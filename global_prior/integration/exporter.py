@@ -289,6 +289,7 @@ class VoxelStateExporter:
         scene_id: str,
         iteration: int,
         target_geo_grid_logits: torch.Tensor | None = None,
+        target_grid_mask: torch.Tensor | None = None,
         target_normals: torch.Tensor | None = None,
         metadata: Mapping[str, Any] | None = None,
         detach_to_cpu: bool = True,
@@ -456,6 +457,11 @@ class VoxelStateExporter:
                 if target_geo_grid_logits is not None
                 else None
             ),
+            target_grid_mask=(
+                target_grid_mask.reshape(-1, 1).bool()
+                if target_grid_mask is not None
+                else None
+            ),
             target_normals=(target_normals.float() if target_normals is not None else None),
             voxel_normals=analytic_normal.float(),
             edge_type=edge_type.long(),
@@ -492,6 +498,7 @@ class VoxelStateExporter:
         scene_id: str,
         iteration: int | None = None,
         target_geo_grid_logits: torch.Tensor | None = None,
+        target_grid_mask: torch.Tensor | None = None,
         target_normals: torch.Tensor | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> VoxelScene:
@@ -507,6 +514,7 @@ class VoxelStateExporter:
             scene_id=scene_id,
             iteration=iteration,
             target_geo_grid_logits=target_geo_grid_logits,
+            target_grid_mask=target_grid_mask,
             target_normals=target_normals,
             metadata={"source_checkpoint": str(source), **dict(metadata or {})},
             detach_to_cpu=True,
