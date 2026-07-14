@@ -1,6 +1,6 @@
 name: local_prior_baseline
 model:
-  input_dim: 72
+  input_dim: 0  # infer the exact exporter/masking schema
   hidden_dim: 128
   local_blocks: 4
   refinement_blocks: 0

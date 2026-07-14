@@ -18,7 +18,8 @@ import yaml
 
 @dataclass
 class ModelConfig:
-    input_dim: int = 72
+    # 0 means infer the exact ordered feature schema from the first sample.
+    input_dim: int = 0
     hidden_dim: int = 128
     local_blocks: int = 2
     refinement_blocks: int = 2
@@ -174,6 +175,8 @@ class ExperimentConfig:
 
     def validate(self) -> None:
         self.global_prior.validate()
+        if self.model.input_dim < 0:
+            raise ValueError("model.input_dim must be zero (infer) or positive")
         if self.model.hidden_dim % self.model.attention_heads:
             raise ValueError("model.hidden_dim must be divisible by attention_heads")
         if self.masking.min_fraction > self.masking.max_fraction:

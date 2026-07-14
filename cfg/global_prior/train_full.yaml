@@ -1,6 +1,6 @@
 name: hierarchical_global_prior_full
 model:
-  input_dim: 72
+  input_dim: 0  # infer the exact exporter/masking schema
   hidden_dim: 128
   local_blocks: 2
   refinement_blocks: 2
