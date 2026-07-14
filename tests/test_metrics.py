@@ -4,6 +4,7 @@ import torch
 from global_prior.metrics import (
     binary_auroc,
     expected_calibration_error,
+    masked_render_metrics,
     masked_region_recovery,
     normal_angular_error_degrees,
 )
@@ -31,3 +32,18 @@ def test_normal_angle_and_recovery() -> None:
         torch.tensor([True, False]),
     )
     assert recovery == pytest.approx(0.5)
+
+
+def test_masked_render_metrics_ignore_pixels_outside_region() -> None:
+    target = torch.zeros(3, 2, 2)
+    prediction = target.clone()
+    prediction[:, 0, 0] = 0.5
+    prediction[:, 1, 1] = 1.0
+    values = masked_render_metrics(
+        prediction,
+        target,
+        torch.tensor([[True, False], [False, False]]),
+    )
+    assert values["MAE"] == pytest.approx(0.5)
+    assert values["PSNR"] == pytest.approx(20 * torch.log10(torch.tensor(2.0)).item())
+    assert values["pixel_fraction"] == pytest.approx(0.25)

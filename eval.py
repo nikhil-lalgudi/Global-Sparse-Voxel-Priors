@@ -24,28 +24,89 @@ import numpy as np
 from PIL import Image
 from tqdm import trange
 from pathlib import Path
+from collections.abc import Mapping
 
 import torch
 
 from src.utils.image_utils import im_pil2tensor
 from src.utils.loss_utils import psnr, ssim, lpips_loss, correct_lpips_loss
+from global_prior.metrics import masked_render_metrics
+
+
+IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 
 
 def read_pairs(renders_dir, gt_dir):
     renders = []
     gts = []
     image_names = []
-    for fname in os.listdir(renders_dir):
-        if fname.endswith("jpg"): continue
+    for fname in sorted(os.listdir(renders_dir)):
+        if Path(fname).suffix.lower() not in IMAGE_SUFFIXES:
+            continue
         render = Image.open(renders_dir / fname)
-        gt = Image.open(gt_dir / fname)
+        gt_path = gt_dir / fname
+        if not gt_path.is_file():
+            raise FileNotFoundError(f"Missing ground-truth image for {fname}: {gt_path}")
+        gt = Image.open(gt_path)
         renders.append(im_pil2tensor(render).unsqueeze(0))
         gts.append(im_pil2tensor(gt).unsqueeze(0))
         image_names.append(fname)
     return renders, gts, image_names
 
 
-def evaluate(model_paths, split):
+def _region_root(override, scene_dir, split, method):
+    if override is None:
+        candidate = scene_dir / split / method / "region_masks"
+        return candidate if candidate.is_dir() else None
+    override = Path(override)
+    candidates = (
+        override / scene_dir.name / split / method,
+        override / scene_dir.name / method,
+        override / method,
+        override,
+    )
+    return next((candidate for candidate in candidates if candidate.is_dir()), None)
+
+
+def _region_directories(root, image_names):
+    if root is None:
+        return {}
+    if any((root / name).is_file() for name in image_names):
+        return {"ambiguous": root}
+    return {
+        child.name: child
+        for child in sorted(root.iterdir())
+        if child.is_dir() and any((child / name).is_file() for name in image_names)
+    }
+
+
+def _read_region_mask(path, spatial_shape):
+    mask = np.asarray(Image.open(path).convert("L"), dtype=np.float32) / 255.0
+    if tuple(mask.shape) != tuple(spatial_shape):
+        raise ValueError(
+            f"Region mask {path} has shape {mask.shape}, expected {tuple(spatial_shape)}"
+        )
+    return torch.from_numpy(mask >= 0.5)
+
+
+def _corruption_metadata(scene_dir, manifest_path):
+    candidates = [Path(manifest_path)] if manifest_path is not None else [
+        scene_dir / "corruption_manifest.json",
+        scene_dir.parent / "corruption_manifest.json",
+    ]
+    source = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if source is None:
+        if manifest_path is not None:
+            raise FileNotFoundError(f"Corruption manifest does not exist: {manifest_path}")
+        return None
+    with source.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"Corruption manifest root must be an object: {source}")
+    return {"path": str(source.resolve()), "payload": payload}
+
+
+def evaluate(model_paths, split, region_mask_dir=None, corruption_manifest=None):
     full_dict = {}
     per_view_dict = {}
     print(split)
@@ -57,8 +118,15 @@ def evaluate(model_paths, split):
         
 
         test_dir = scene_dir / split
+        scene_metadata = {
+            "split": split,
+            "corruption": _corruption_metadata(scene_dir, corruption_manifest),
+            "region_mask_override": (
+                str(Path(region_mask_dir).resolve()) if region_mask_dir is not None else None
+            ),
+        }
 
-        for method in os.listdir(test_dir):
+        for method in sorted(os.listdir(test_dir)):
             method_dir = test_dir / method
             if not method_dir.is_dir():
                 continue
@@ -72,6 +140,14 @@ def evaluate(model_paths, split):
             psnrs = []
             lpipss = []
             correct_lpipss = []
+            region_dirs = _region_directories(
+                _region_root(region_mask_dir, scene_dir, split, method), image_names
+            )
+            region_values = {
+                name: {"PSNR": [], "MAE": [], "pixel_fraction": []}
+                for name in region_dirs
+            }
+            per_view_regions = {name: {} for name in region_dirs}
 
             for idx in trange(len(renders)):
                 im_render = renders[idx].cuda()
@@ -81,6 +157,16 @@ def evaluate(model_paths, split):
                 psnrs.append(psnr(im_render, im_gt).item())
                 lpipss.append(lpips_loss(im_render, im_gt).item())
                 correct_lpipss.append(correct_lpips_loss(im_render, im_gt).item())
+                for region_name, region_dir in region_dirs.items():
+                    mask_path = region_dir / image_names[idx]
+                    if not mask_path.is_file():
+                        continue
+                    mask = _read_region_mask(mask_path, im_render.shape[-2:]).to(im_render.device)
+                    values = masked_render_metrics(im_render, im_gt, mask)
+                    scalar_values = {name: float(value) for name, value in values.items()}
+                    per_view_regions[region_name][image_names[idx]] = scalar_values
+                    for name, value in scalar_values.items():
+                        region_values[region_name][name].append(value)
                 del im_render, im_gt
                 torch.cuda.empty_cache()
 
@@ -95,25 +181,37 @@ def evaluate(model_paths, split):
             print(f"  LPIPS: {avg_correct_lpips:>12.7f} (corrected)")
             print("")
 
+            region_averages = {
+                region: {
+                    name: float(np.mean(values)) if values else float("nan")
+                    for name, values in metrics.items()
+                } | {"evaluated_views": len(per_view_regions[region])}
+                for region, metrics in region_values.items()
+            }
             full_dict[scene_dir][method] = {
                 "SSIM": avg_ssim,
                 "PSNR": avg_psnr,
                 "LPIPS": avg_lpips,
                 "LPIPS-corrected": avg_correct_lpips,
+                "regions": region_averages,
             }
             per_view_dict[scene_dir][method] = {
                 "SSIM": {name: ssim for ssim, name in zip(ssims, image_names)},
                 "PSNR": {name: psnr for psnr, name in zip(psnrs, image_names)},
                 "LPIPS": {name: lp for lp, name in zip(lpipss, image_names)},
                 "LPIPS-corrected": {name: lp for lp, name in zip(correct_lpipss, image_names)},
+                "regions": per_view_regions,
             }
 
         with open(scene_dir / "results.json", 'w') as f:
             json.dump(full_dict[scene_dir], f, indent=True)
         with open(scene_dir / "per_view.json", 'w') as f:
             json.dump(per_view_dict[scene_dir], f, indent=True)
+        with open(scene_dir / "evaluation_metadata.json", 'w') as f:
+            json.dump(scene_metadata, f, indent=True)
         print("Saved to", scene_dir / "results.json")
         print("Saved to", scene_dir / "per_view.json")
+        print("Saved to", scene_dir / "evaluation_metadata.json")
 
 
 if __name__ == "__main__":
@@ -121,8 +219,28 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Quantitative evaluation of the rendered images.")
     parser.add_argument('--split', type=str, default="test")
+    parser.add_argument(
+        '--region_mask_dir',
+        type=Path,
+        default=None,
+        help=(
+            "Optional mask root. Supports <scene>/<split>/<method>/<region>/<image> or "
+            "a direct directory; otherwise each method's region_masks/ directory is used."
+        ),
+    )
+    parser.add_argument(
+        '--corruption_manifest',
+        type=Path,
+        default=None,
+        help="Optional corruption_manifest.json recorded with evaluation outputs.",
+    )
     parser.add_argument('model_paths', nargs=argparse.REMAINDER, type=Path)
     args = parser.parse_args()
 
     assert len(args.model_paths) > 0
-    evaluate(args.model_paths, args.split)
+    evaluate(
+        args.model_paths,
+        args.split,
+        region_mask_dir=args.region_mask_dir,
+        corruption_manifest=args.corruption_manifest,
+    )

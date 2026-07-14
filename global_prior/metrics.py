@@ -156,3 +156,49 @@ def robustness_report(
             clean[name], corrupted[name], higher_is_better=higher_is_better.get(name, True)
         )
     return result
+
+
+def masked_render_metrics(
+    prediction: Tensor,
+    target: Tensor,
+    region_mask: Tensor,
+) -> dict[str, Tensor]:
+    """Compute image metrics only over a named ambiguous pixel region.
+
+    ``prediction`` and ``target`` may be ``[C,H,W]`` or ``[B,C,H,W]``.
+    The mask may be ``[H,W]`` or carry singleton batch/channel axes.  PSNR
+    and MAE are reduced over selected pixels and all color channels; the
+    returned region fraction is independent of channel count.
+    """
+
+    if prediction.shape != target.shape:
+        raise ValueError("prediction and target must have the same shape")
+    if prediction.ndim == 3:
+        prediction = prediction.unsqueeze(0)
+        target = target.unsqueeze(0)
+    if prediction.ndim != 4:
+        raise ValueError("render tensors must have shape [C,H,W] or [B,C,H,W]")
+    mask = region_mask.to(device=prediction.device, dtype=torch.bool)
+    while mask.ndim < 4:
+        mask = mask.unsqueeze(0)
+    if mask.shape[-2:] != prediction.shape[-2:]:
+        raise ValueError("region mask and render spatial dimensions do not match")
+    try:
+        mask = torch.broadcast_to(
+            mask,
+            (prediction.shape[0], 1, prediction.shape[-2], prediction.shape[-1]),
+        )
+    except RuntimeError as error:
+        raise ValueError("region mask batch dimension is not broadcastable") from error
+    selected_pixels = mask.sum()
+    if not bool(selected_pixels):
+        nan = prediction.new_tensor(float("nan"))
+        return {"PSNR": nan, "MAE": nan, "pixel_fraction": prediction.new_zeros(())}
+    channel_mask = mask.expand(-1, prediction.shape[1], -1, -1)
+    error = prediction - target
+    denominator = channel_mask.sum().to(prediction.dtype)
+    mse = error.square().masked_select(channel_mask).sum() / denominator
+    mae = error.abs().masked_select(channel_mask).sum() / denominator
+    psnr_value = -10.0 * torch.log10(mse.clamp_min(torch.finfo(mse.dtype).tiny))
+    fraction = selected_pixels.to(prediction.dtype) / mask.numel()
+    return {"PSNR": psnr_value, "MAE": mae, "pixel_fraction": fraction}
