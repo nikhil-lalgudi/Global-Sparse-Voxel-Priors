@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from types import SimpleNamespace
 import time
@@ -12,7 +11,7 @@ from typing import Any, Mapping
 import torch
 
 from global_prior.checkpoint import LoadedPrior, load_prior_checkpoint
-from global_prior.data.features import build_voxel_features
+from global_prior.data.collate import make_voxel_prior_sample
 from global_prior.data.scene_format import VoxelScene
 from global_prior.utils import move_to_device
 
@@ -47,16 +46,21 @@ def scene_to_inference_batch(
 ) -> SimpleNamespace:
     """Build the model's duck-typed batch contract from one exported scene."""
 
-    bundle = build_voxel_features(scene)
-    if expected_feature_names and bundle.names != expected_feature_names:
-        missing = sorted(set(expected_feature_names) - set(bundle.names))
-        extra = sorted(set(bundle.names) - set(expected_feature_names))
+    sample = make_voxel_prior_sample(
+        scene,
+        structured_mask=None,
+        append_validity_masks=True,
+        append_mask_indicators=True,
+    )
+    if expected_feature_names and sample.feature_names != expected_feature_names:
+        missing = sorted(set(expected_feature_names) - set(sample.feature_names))
+        extra = sorted(set(sample.feature_names) - set(expected_feature_names))
         raise ValueError(
             "Runtime voxel feature schema differs from checkpoint: "
             f"missing={missing[:8]}, extra={extra[:8]}"
         )
     n = scene.num_voxels
-    dtype = bundle.features.dtype
+    dtype = sample.voxel_features.dtype
     levels = scene.levels
     if n:
         level_uncertainty = (
@@ -68,8 +72,8 @@ def scene_to_inference_batch(
     def column(names: tuple[str, ...], default: float = 0.0) -> torch.Tensor:
         value = _evidence_column(scene, names)
         if value is None:
-            return torch.full((n, 1), default, device=bundle.features.device, dtype=dtype)
-        return value.to(bundle.features)
+            return torch.full((n, 1), default, device=sample.voxel_features.device, dtype=dtype)
+        return value.to(sample.voxel_features)
 
     visibility = column(("visibility_count", "num_cameras", "view_count"))
     if scene.metadata.get("normalization_version") is None:
@@ -87,15 +91,15 @@ def scene_to_inference_batch(
         ],
         dim=-1,
     )
-    masks = {name: value for name, value in bundle.masks.items()}
+    masks = {name: value for name, value in sample.masks.items()}
     target_mask = getattr(scene, "target_grid_mask", None)
     return SimpleNamespace(
-        voxel_features=bundle.features,
-        feature_names=bundle.names,
+        voxel_features=sample.voxel_features,
+        feature_names=sample.feature_names,
         voxel_positions=scene.vox_center,
         voxel_levels=scene.octlevel,
         voxel_sizes=scene.vox_size,
-        voxel_normals=bundle.center_normals,
+        voxel_normals=sample.voxel_normals,
         edge_index=scene.edge_index,
         edge_type=scene.resolved_edge_type(),
         edge_attr=scene.edge_attr,
