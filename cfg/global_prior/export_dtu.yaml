@@ -1,0 +1,10 @@
+name: export_dtu_voxel_states
+export:
+  iterations: [5000, 8000, 12000, 16000, 20000]
+  output_dir: data/voxel_states
+  format_version: 1
+  coarse_level_offset: 3
+  deterministic_statistics_pass: true
+global_prior:
+  enabled: false
+  export_iterations: [5000, 8000, 12000, 16000, 20000]

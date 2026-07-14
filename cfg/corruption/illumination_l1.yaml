@@ -1,0 +1,15 @@
+name: illumination_l1
+severity: 1
+corruptions:
+  - type: exposure
+    stops: [-0.5, 0.5]
+    probability: 0.6
+  - type: gamma
+    range: [0.85, 1.2]
+    probability: 0.5
+  - type: white_balance
+    range: [0.9, 1.1]
+    probability: 0.5
+  - type: spatial_shadow
+    strength: [0.1, 0.25]
+    probability: 0.4

@@ -1,0 +1,10 @@
+name: textureless_l1
+severity: 1
+corruptions:
+  - type: texture_attenuation
+    blend: [0.35, 0.6]
+    region_fraction: [0.15, 0.35]
+    probability: 1.0
+  - type: contrast
+    range: [0.45, 0.7]
+    probability: 0.5

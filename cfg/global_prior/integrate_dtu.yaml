@@ -1,0 +1,17 @@
+name: integrate_global_prior_dtu
+global_prior:
+  enabled: true
+  checkpoint: checkpoints/global_prior/best.pt
+  mode: correction
+  start_iter: 5000
+  end_iter: 16000
+  interval: 1000
+  step_size: 0.1
+  max_grid_delta: 0.5
+  momentum_keep: 0.0
+  coarse_level_offset: 3
+  max_global_tokens: 512
+  use_photo_stats: true
+  use_depth_stats: true
+  use_multiview_stats: true
+  export_iterations: [5000, 8000, 12000, 16000, 20000]

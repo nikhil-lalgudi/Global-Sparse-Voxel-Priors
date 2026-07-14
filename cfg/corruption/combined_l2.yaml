@@ -1,0 +1,25 @@
+name: combined_l2
+severity: 2
+corruptions:
+  - type: exposure
+    stops: [-1.0, 1.0]
+    probability: 0.7
+  - type: gamma
+    range: [0.7, 1.5]
+    probability: 0.6
+  - type: white_balance
+    range: [0.75, 1.25]
+    probability: 0.6
+  - type: contrast
+    range: [0.2, 0.6]
+    probability: 0.6
+  - type: spatial_shadow
+    strength: [0.2, 0.55]
+    probability: 0.6
+  - type: texture_attenuation
+    blend: [0.5, 0.8]
+    region_fraction: [0.2, 0.5]
+    probability: 0.7
+  - type: specular_overlay
+    amplitude: [0.05, 0.25]
+    probability: 0.4
