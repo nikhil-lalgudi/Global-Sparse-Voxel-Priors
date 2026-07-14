@@ -29,6 +29,11 @@ For a full GeoSVR reconstruction, use the upstream CUDA environment below and
 install the custom rasterizer. The renderer is CUDA-only; export, prior training,
 and synthetic tests do not import it.
 
+The runtime adapter remains compatible with GeoSVR's Python 3.9 / PyTorch 1.13.1
+environment. Install this repository there with `python -m pip install -e .`
+(the standalone prior environment uses a newer PyTorch, but checkpoints contain
+ordinary state dictionaries and are portable between the two supported stacks).
+
 Core workflow:
 
 ```bash
@@ -46,11 +51,19 @@ python -m global_prior.train_prior --config cfg/global_prior/train_mvp.yaml
 python -m global_prior.evaluate_prior \
   --config cfg/global_prior/train_mvp.yaml \
   --checkpoint checkpoints/global_prior/mvp/best.pt
+
+# Build Section 21.4 low-gradient and replayed synthetic-corruption masks.
+# Optional scalar-map directories add variance, visibility, and depth masks.
+python tools/build_region_masks.py \
+  --dataset_path data/corrupted/scan24 \
+  --output_path outputs/region_masks/scan24
 ```
 
-The current implementation status and benchmark-dependent go/no-go checks are
-reported by `tools/check_go_no_go.py`. No benchmark result is claimed without a
-recorded run manifest and source artifacts.
+The [implementation status](IMPLEMENTATION_STATUS.md) maps every section through
+Section 26 to code or an explicitly data-dependent deliverable. Benchmark gates
+are evaluated by `tools/check_go_no_go.py`; no result is claimed without a run
+manifest and source artifacts. The ordered A0–A7 command matrix is documented in
+`cfg/global_prior/ablations/README.md`.
 
 This repository is research/evaluation-only under the included NVIDIA SVRaster
 license and also retains `LICENSE_inria.md`. See `THIRD_PARTY_NOTICES.md` and
