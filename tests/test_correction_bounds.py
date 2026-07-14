@@ -28,6 +28,7 @@ def test_shared_grid_correction_is_bounded_and_resets_only_changed_moments() -> 
         max_delta=0.2,
         optimizer=optimizer,
         momentum_keep=0.0,
+        grid_delta_is_gated=False,
     )
     # Adam's initial update is -0.1; the direct correction adds +/-0.2.
     assert torch.allclose(geometry.detach(), torch.tensor([[0.1], [-0.1], [-0.3]]), atol=1e-5)
@@ -42,7 +43,8 @@ def test_corner_aggregation_uses_shared_indices_and_one_gate_application() -> No
     delta = torch.stack([torch.ones(8), torch.full((8,), 3.0)])
     gate = torch.tensor([[0.25], [0.75]])
     grid_delta, grid_gate, coverage = prepare_grid_correction(delta, gate, vox_key, 15)
-    assert torch.allclose(grid_delta[1], torch.tensor([2.0]))
+    # mean([1 * .25, 3 * .75]) -- gate is applied before aggregation.
+    assert torch.allclose(grid_delta[1], torch.tensor([1.25]))
     assert torch.allclose(grid_gate[1], torch.tensor([0.5]))
     assert coverage[1].item() == 2
 

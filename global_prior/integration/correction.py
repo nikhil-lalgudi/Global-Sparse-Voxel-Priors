@@ -98,11 +98,12 @@ def prepare_grid_correction(
     num_grid_points: int,
     voxel_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Aggregate voxel-corner proposals and gates onto shared grid points.
+    """Aggregate effective voxel-corner corrections onto shared grid points.
 
-    Raw corrections and gates are averaged separately.  The gate is multiplied
-    exactly once when the bounded update is applied, which keeps shared-corner
-    semantics explicit and makes the no-gating ablation unambiguous.
+    Section 7 defines the effective proposal as ``gate * raw_delta`` *before*
+    Section 3's shared-grid aggregation.  Doing the multiplication after
+    separately averaging deltas and gates would introduce cross terms and make
+    training differ from reconstruction-time integration.
     """
 
     if voxel_corner_delta.ndim != 2 or voxel_corner_delta.shape[1] != 8:
@@ -118,10 +119,10 @@ def prepare_grid_correction(
     corner_weight = None
     if voxel_weight is not None:
         corner_weight = torch.broadcast_to(voxel_weight, voxel_corner_delta.shape).reshape(-1, 1)
-    grid_delta, coverage = _scatter_mean(
-        voxel_corner_delta, vox_key, num_grid_points, corner_weight
-    )
     corner_gate = voxel_gate.expand(-1, 8)
+    grid_delta, coverage = _scatter_mean(
+        voxel_corner_delta * corner_gate, vox_key, num_grid_points, corner_weight
+    )
     grid_gate, _ = _scatter_mean(corner_gate, vox_key, num_grid_points, corner_weight)
     grid_gate = grid_gate.clamp(0.0, 1.0)
     return grid_delta, grid_gate, coverage
@@ -146,6 +147,7 @@ def apply_global_correction(
     max_delta: float,
     optimizer: torch.optim.Optimizer | None = None,
     momentum_keep: float = 0.0,
+    grid_delta_is_gated: bool = True,
     changed_epsilon: float = 1.0e-8,
     predicted_uncertainty: torch.Tensor | None = None,
 ) -> CorrectionStats:
@@ -162,7 +164,8 @@ def apply_global_correction(
         raise ValueError(
             f"Correction shapes {delta.shape}/{gate.shape} do not match geometry {parameter.shape}"
         )
-    effective = (step_size * gate * delta).clamp(min=-max_delta, max=max_delta)
+    gated_delta = delta if grid_delta_is_gated else gate * delta
+    effective = (step_size * gated_delta).clamp(min=-max_delta, max=max_delta)
     changed = effective.abs().reshape(parameter.shape[0], -1).amax(dim=1) > changed_epsilon
     parameter.add_(effective)
     damp_adam_state(optimizer, parameter, changed, momentum_keep)
