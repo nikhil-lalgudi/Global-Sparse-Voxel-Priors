@@ -1,0 +1,22 @@
+{
+  "geosvr_reproduced_one_scene": null,
+  "voxel_states_exported": null,
+  "shared_grid_aggregation_correct": true,
+  "one_scene_overfit_succeeds": null,
+  "global_beats_local_heldout_masks": null,
+  "capacity_matched": null,
+  "inference_fits_memory": null,
+  "renderer_stable_after_correction": null,
+  "clean_improved_scene_count": null,
+  "corruption_robustness_consistent": null,
+  "ambiguous_regions_improve_with_clean_preserved": null,
+  "positive_mean_geometry": null,
+  "robustness_gain": null,
+  "local_global_ablation": null,
+  "gating_ablation": null,
+  "runtime_overhead_fraction": null,
+  "rendering_quality_preserved": null,
+  "heldout_scene_generalization": null,
+  "strong_qualitative_example_count": null,
+  "deterministic_scripts_and_seeds": true
+}
