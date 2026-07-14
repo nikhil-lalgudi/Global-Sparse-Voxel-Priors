@@ -53,6 +53,16 @@ class SVProperties:
         return self._shs
 
     @property
+    def voxel_corner_geo(self):
+        """Gather the current shared-grid geometry for every voxel corner.
+
+        This intentionally performs a fresh indexed read on every access.  The
+        geometry values change at each optimizer step, and ``vox_key`` changes
+        whenever the adaptive octree layout is rebuilt.
+        """
+        return self._geo_grid_pts[self.vox_key.long()]
+
+    @property
     def signature(self):
         # Signature to check if the voxel grid layout is updated
         return (

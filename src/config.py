@@ -231,6 +231,24 @@ cfg.auto_exposure = CfgNode(dict(
     auto_exposure_upd_ckpt = [5000, 10000, 15000]
 ))
 
+cfg.global_prior = CfgNode(dict(
+    enabled = False,
+    checkpoint = None,
+    mode = "correction",
+    start_iter = 5000,
+    end_iter = 16000,
+    interval = 1000,
+    step_size = 0.1,
+    max_grid_delta = 0.5,
+    momentum_keep = 0.0,
+    coarse_level_offset = 3,
+    max_global_tokens = 512,
+    use_photo_stats = True,
+    use_depth_stats = True,
+    use_multiview_stats = True,
+    export_iterations = [5000, 8000, 12000, 16000, 20000],
+))
+
 for i_cfg in cfg.values():
     i_cfg.set_new_allowed(True)
 
@@ -256,6 +274,11 @@ def update_argparser(parser):
                 group.add_argument(f"--{key}", default=value, type=type(value[0]), nargs="*")
             elif t == tuple:
                 group.add_argument(f"--{key}", default=value, type=type(value[0]), nargs=len(value))
+            elif value is None:
+                # ``NoneType`` cannot parse a command-line value.  YACS accepts
+                # a string in place of a null default, which is what checkpoint
+                # overrides need here.
+                group.add_argument(f"--{key}", default=value, type=str)
             else:
                 group.add_argument(f"--{key}", default=value, type=t)
 

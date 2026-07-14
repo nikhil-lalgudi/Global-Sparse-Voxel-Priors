@@ -61,3 +61,56 @@ class SparseVoxelModel(SVConstructor, SVProperties, SVRenderer, SVAdaptive, SVOp
             '_geo_grid_pts',
         ]
         self.state_attr_names = ['exp_avg', 'exp_avg_sq']
+
+    def gather_voxel_corner_geometry(self) -> torch.Tensor:
+        """Return current shared-grid geometry as an ``[N, 8]`` tensor."""
+        corner_geo = self.voxel_corner_geo
+        if corner_geo.ndim == 3 and corner_geo.shape[-1] == 1:
+            corner_geo = corner_geo.squeeze(-1)
+        return corner_geo
+
+    @torch.no_grad()
+    def apply_grid_delta(
+        self,
+        delta: torch.Tensor,
+        gate: torch.Tensor,
+        step_size: float,
+        max_delta: float,
+        momentum_keep: float,
+    ):
+        """Apply a bounded, confidence-gated correction to the shared grid.
+
+        The integration import is deliberately local: constructing a plain
+        GeoSVR model with the prior disabled must not import the prior stack.
+        Adam moments are damped only for grid rows whose value changed.
+        """
+        from global_prior.integration.correction import apply_global_correction
+
+        geometry = self._geo_grid_pts
+        delta = torch.as_tensor(delta)
+        gate = torch.as_tensor(gate)
+        if delta.ndim == 1:
+            delta = delta.unsqueeze(-1)
+        if gate.ndim == 0:
+            gate = gate.expand_as(geometry)
+        elif gate.ndim == 1:
+            gate = gate.unsqueeze(-1)
+        try:
+            delta = torch.broadcast_to(delta, geometry.shape)
+            gate = torch.broadcast_to(gate, geometry.shape)
+        except RuntimeError as error:
+            raise ValueError(
+                "delta and gate must be broadcastable to the shared geometry "
+                f"shape {tuple(geometry.shape)}"
+            ) from error
+
+        return apply_global_correction(
+            self,
+            delta,
+            gate,
+            step_size=step_size,
+            max_delta=max_delta,
+            optimizer=getattr(self, 'optimizer', None),
+            momentum_keep=momentum_keep,
+            grid_delta_is_gated=False,
+        )

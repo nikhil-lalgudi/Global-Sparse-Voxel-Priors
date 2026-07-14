@@ -6,6 +6,10 @@
 # distribution of this software and related documentation without an express
 # license agreement from NVIDIA CORPORATION is strictly prohibited.
 
+from dataclasses import dataclass
+import inspect
+from typing import Mapping
+
 import torch
 
 from src.utils import activation_utils
@@ -26,7 +30,263 @@ There are three types of data mode to tackle.
    A grid point parameter can be shared by adjacent voxels.
 '''
 
+@dataclass(frozen=True)
+class LayoutChangeInfo:
+    """Identity and row mappings produced by an adaptive layout mutation.
+
+    ``new_to_old_voxel`` maps every new voxel to the old row from which its
+    persistent evidence should be initialized.  For retained voxels this is an
+    exact identity match; for new children it is the subdivided parent row.
+    ``exact_new_to_old_voxel`` is ``-1`` for those newly-created children.
+
+    The old tensors are references to the pre-mutation layout, not clones.  A
+    listener that needs to retain them beyond its synchronous callback should
+    explicitly clone or move them to CPU.
+    """
+
+    operation: str
+    version: int
+    old_signature: object
+    new_signature: object
+    old_octpath: torch.Tensor
+    old_octlevel: torch.Tensor
+    new_octpath: torch.Tensor
+    new_octlevel: torch.Tensor
+    old_grid_pts_key: torch.Tensor
+    new_grid_pts_key: torch.Tensor
+    kept_old_indices: torch.Tensor
+    subdivided_old_indices: torch.Tensor
+    old_to_new_voxel: torch.Tensor
+    new_to_old_voxel: torch.Tensor
+    exact_new_to_old_voxel: torch.Tensor
+    new_voxel_is_child: torch.Tensor
+    optimizer_renewed: bool
+
+    @property
+    def old_voxel_count(self):
+        return len(self.old_octpath)
+
+    @property
+    def new_voxel_count(self):
+        return len(self.new_octpath)
+
+    @property
+    def new_parent_old_index(self):
+        """Old parent rows for children and ``-1`` for retained voxels."""
+        parent = torch.full_like(self.new_to_old_voxel, -1)
+        parent[self.new_voxel_is_child] = self.new_to_old_voxel[self.new_voxel_is_child]
+        return parent
+
+    @property
+    def old_voxel_identity(self):
+        return torch.cat(
+            [self.old_octpath.long().reshape(-1, 1), self.old_octlevel.long().reshape(-1, 1)],
+            dim=1,
+        )
+
+    @property
+    def new_voxel_identity(self):
+        return torch.cat(
+            [self.new_octpath.long().reshape(-1, 1), self.new_octlevel.long().reshape(-1, 1)],
+            dim=1,
+        )
+
+    def transfer_voxel_tensor(self, tensor, inherit_children=True, fill_value=0):
+        """Transfer an old per-voxel tensor into the new row layout.
+
+        With the default ``inherit_children=True``, subdivision children copy
+        their parent's row.  Setting it to false copies exact survivors only
+        and initializes new children with ``fill_value``.
+        """
+        if tensor.ndim == 0 or tensor.shape[0] != self.old_voxel_count:
+            raise ValueError(
+                "a transferred tensor must have one leading row per old voxel "
+                f"({self.old_voxel_count})"
+            )
+        if inherit_children:
+            source = self.new_to_old_voxel.to(tensor.device)
+            return tensor.index_select(0, source)
+
+        shape = (self.new_voxel_count, *tensor.shape[1:])
+        transferred = torch.full(shape, fill_value, dtype=tensor.dtype, device=tensor.device)
+        exact = self.exact_new_to_old_voxel.to(tensor.device)
+        has_source = exact >= 0
+        transferred[has_source] = tensor.index_select(0, exact[has_source])
+        return transferred
+
+    def transfer_evidence(self, evidence, inherit_children=True, fill_value=0):
+        """Transfer a mapping of named per-voxel evidence tensors."""
+        if not isinstance(evidence, Mapping):
+            raise TypeError("evidence must be a mapping of names to tensors")
+        return {
+            name: self.transfer_voxel_tensor(
+                value,
+                inherit_children=inherit_children,
+                fill_value=fill_value,
+            )
+            for name, value in evidence.items()
+        }
+
+    def transfer_evidence_buffer(self, buffer):
+        """Remap a duck-typed ``EvidenceBuffer`` without importing the prior.
+
+        Exact octree identities are preserved and subdivision children inherit
+        their old parent's EMA values.  The optional ``recently_subdivided``
+        field is marked for new children.
+        """
+        required = ('keys', 'values', 'valid', 'fields', 'initialize')
+        if not all(hasattr(buffer, name) for name in required):
+            raise TypeError("buffer does not implement the EvidenceBuffer interface")
+        if buffer.keys is None:
+            destination = self.new_octpath.device
+        else:
+            destination = buffer.keys.device
+            old_identity = self.old_voxel_identity.to(destination)
+            if buffer.keys.shape != old_identity.shape or not torch.equal(
+                    buffer.keys.to(destination), old_identity):
+                raise ValueError("evidence buffer does not match the pre-change voxel layout")
+
+        old_values = dict(buffer.values)
+        old_valid = dict(buffer.valid)
+        new_identity = self.new_voxel_identity.to(destination)
+        buffer.initialize(
+            new_identity,
+            signature=self.new_signature,
+            device=destination,
+        )
+        for name in buffer.fields:
+            if name in old_values:
+                buffer.values[name].copy_(
+                    self.transfer_voxel_tensor(old_values[name]).to(destination))
+            if name in old_valid:
+                buffer.valid[name].copy_(
+                    self.transfer_voxel_tensor(old_valid[name]).to(destination))
+        if 'recently_subdivided' in buffer.values:
+            child = self.new_voxel_is_child.to(destination)
+            buffer.values['recently_subdivided'][child] = 1.0
+            buffer.valid['recently_subdivided'][child] = True
+        return int((self.exact_new_to_old_voxel >= 0).sum().item())
+
+    def grid_index_mappings(self):
+        """Return exact ``(new_to_old, old_to_new)`` shared-grid mappings.
+
+        Grid-point mappings are computed lazily because materializing them can
+        be expensive for large scenes.  Newly introduced or removed grid rows
+        receive ``-1``.
+        """
+        old_keys = self.old_grid_pts_key
+        new_keys = self.new_grid_pts_key.to(old_keys.device)
+        if old_keys.ndim == 1:
+            old_keys = old_keys.unsqueeze(-1)
+        if new_keys.ndim == 1:
+            new_keys = new_keys.unsqueeze(-1)
+        if old_keys.shape[1:] != new_keys.shape[1:]:
+            raise ValueError("old and new grid keys must have the same row shape")
+
+        combined = torch.cat([old_keys, new_keys], dim=0)
+        if combined.numel() == 0:
+            return (
+                torch.empty(len(new_keys), dtype=torch.long, device=old_keys.device),
+                torch.empty(len(old_keys), dtype=torch.long, device=old_keys.device),
+            )
+        _, inverse = torch.unique(combined, dim=0, return_inverse=True)
+        old_inverse = inverse[:len(old_keys)]
+        new_inverse = inverse[len(old_keys):]
+        lookup_size = int(inverse.max().item()) + 1
+
+        old_lookup = torch.full(
+            (lookup_size,), -1, dtype=torch.long, device=old_keys.device)
+        old_lookup[old_inverse] = torch.arange(len(old_keys), device=old_keys.device)
+        new_to_old = old_lookup[new_inverse]
+
+        new_lookup = torch.full_like(old_lookup, -1)
+        new_lookup[new_inverse] = torch.arange(len(new_keys), device=old_keys.device)
+        old_to_new = new_lookup[old_inverse]
+        return new_to_old, old_to_new
+
+
 class SVAdaptive:
+
+    @property
+    def layout_version(self):
+        """Monotonic count of completed pruning/subdivision operations."""
+        return getattr(self, '_layout_version', 0)
+
+    @property
+    def layout_change_in_progress(self):
+        return getattr(self, '_layout_change_in_progress', False)
+
+    def register_layout_change_callback(self, callback):
+        """Register a synchronous layout listener.
+
+        A function may accept ``(model, change)`` or just ``(change)``.  An
+        adapter object with an ``on_layout_change`` method is accepted too.  A
+        prior ``EvidenceBuffer`` can be registered directly and is remapped by
+        identity/parentage.  Registering the same listener twice is a no-op.
+        """
+        target = getattr(callback, 'on_layout_change', callback)
+        if not callable(target):
+            raise TypeError("layout callback must be callable or define on_layout_change")
+        callbacks = getattr(self, '_layout_change_callbacks', None)
+        if callbacks is None:
+            callbacks = []
+            self._layout_change_callbacks = callbacks
+        if not any(existing is callback for existing in callbacks):
+            callbacks.append(callback)
+        return callback
+
+    def unregister_layout_change_callback(self, callback):
+        callbacks = getattr(self, '_layout_change_callbacks', None)
+        if callbacks is None:
+            return False
+        for index, existing in enumerate(callbacks):
+            if existing is callback:
+                callbacks.pop(index)
+                return True
+        return False
+
+    def invalidate_layout_caches(self):
+        """Drop model-side tensors derived from the sparse layout."""
+        for name in (
+            '_vox_size_inv',
+            '_vox_size_inv_signature',
+            '_grid_pts_xyz',
+            '_grid_pts_xyz_signature',
+        ):
+            if hasattr(self, name):
+                delattr(self, name)
+
+    def _invoke_layout_change_callback(self, callback, change):
+        if all(hasattr(callback, name) for name in ('keys', 'values', 'valid', 'initialize')):
+            change.transfer_evidence_buffer(callback)
+            return
+        target = getattr(callback, 'on_layout_change', callback)
+        try:
+            signature = inspect.signature(target)
+        except (TypeError, ValueError):
+            target(self, change)
+            return
+        try:
+            signature.bind(self, change)
+        except TypeError:
+            try:
+                signature.bind(change)
+            except TypeError as error:
+                raise TypeError(
+                    "layout callback must accept (model, change) or (change)"
+                ) from error
+            target(change)
+        else:
+            target(self, change)
+
+    def _notify_layout_change(self, change):
+        self._layout_version = change.version
+        self.invalidate_layout_caches()
+        for callback in tuple(getattr(self, '_layout_change_callbacks', ())):
+            self._invoke_layout_change_callback(callback, change)
+
+    # Public alias for integrations that perform an out-of-tree layout edit.
+    notify_layout_change = _notify_layout_change
 
     @torch.no_grad()
     def pruning(self, prune_mask, renew_states=True):
@@ -37,12 +297,56 @@ class SVAdaptive:
             @prune_mask      [N] Mask indicating the voxels to prune.
             @renew_states    Set to false if you want to renew optimizer in other place.
         '''
+        if prune_mask.ndim == 2 and prune_mask.shape[1] == 1:
+            prune_mask = prune_mask.squeeze(1)
+        if prune_mask.ndim != 1 or prune_mask.numel() != self.num_voxels:
+            raise ValueError("prune_mask must contain one value per voxel")
+        prune_mask = prune_mask.to(dtype=torch.bool)
         kept_idx = (~prune_mask).argwhere().squeeze(1)
-        self.clear_optimizer_states()
-        self._prune_attr(kept_idx)
-        self._prune_voxel_parameters(kept_idx)
-        self._prune_grid_pts_parameters(kept_idx)
-        self.renew_optimizer_states()
+
+        old_signature = getattr(self, 'signature', None)
+        old_octpath = self.octpath.detach()
+        old_octlevel = self.octlevel.detach()
+        old_grid_pts_key = self.grid_pts_key.detach()
+        old_voxel_count = self.num_voxels
+
+        self._layout_change_in_progress = True
+        try:
+            self.clear_optimizer_states()
+            self._prune_attr(kept_idx)
+            self._prune_voxel_parameters(kept_idx)
+            self._prune_grid_pts_parameters(kept_idx)
+            if renew_states:
+                self.renew_optimizer_states()
+        finally:
+            self._layout_change_in_progress = False
+
+        old_to_new = torch.full(
+            (old_voxel_count,), -1, dtype=torch.long, device=kept_idx.device)
+        old_to_new[kept_idx] = torch.arange(len(kept_idx), device=kept_idx.device)
+        empty = torch.empty(0, dtype=torch.long, device=kept_idx.device)
+        change = LayoutChangeInfo(
+            operation='prune',
+            version=self.layout_version + 1,
+            old_signature=old_signature,
+            new_signature=getattr(self, 'signature', None),
+            old_octpath=old_octpath,
+            old_octlevel=old_octlevel,
+            new_octpath=self.octpath.detach(),
+            new_octlevel=self.octlevel.detach(),
+            old_grid_pts_key=old_grid_pts_key,
+            new_grid_pts_key=self.grid_pts_key.detach(),
+            kept_old_indices=kept_idx,
+            subdivided_old_indices=empty,
+            old_to_new_voxel=old_to_new,
+            new_to_old_voxel=kept_idx,
+            exact_new_to_old_voxel=kept_idx,
+            new_voxel_is_child=torch.zeros(
+                len(kept_idx), dtype=torch.bool, device=kept_idx.device),
+            optimizer_renewed=bool(renew_states),
+        )
+        self._notify_layout_change(change)
+        return change
 
     @torch.no_grad()
     def subdividing(self, subdivide_mask, save_gpu=False, renew_states=True):
@@ -54,18 +358,67 @@ class SVAdaptive:
             @save_gpu        Set to true if you want to save some GPU memory.
             @renew_states    Set to false if you want to renew optimizer in other place.
         '''
-        # Compute voxel index to keep and to subdivided
-        if len(subdivide_mask.shape) == 2:
+        # Compute voxel index to keep and to subdivide.
+        if subdivide_mask.ndim == 2 and subdivide_mask.shape[1] == 1:
             subdivide_mask = subdivide_mask.squeeze(1)
+        if subdivide_mask.ndim != 1 or subdivide_mask.numel() != self.num_voxels:
+            raise ValueError("subdivide_mask must contain one value per voxel")
+        subdivide_mask = subdivide_mask.to(dtype=torch.bool)
         kept_idx = (~subdivide_mask).argwhere().squeeze(1)
         subdivide_idx = subdivide_mask.argwhere().squeeze(1)
 
         # Subdivided the selected voxels into their eight octants
-        self.clear_optimizer_states()
-        self._subdivide_attr(kept_idx, subdivide_idx)
-        self._subdivide_voxel_parameters(kept_idx, subdivide_idx)
-        self._subdivide_grid_pts_parameters(kept_idx, subdivide_idx, save_gpu=save_gpu)
-        self.renew_optimizer_states()
+        old_signature = getattr(self, 'signature', None)
+        old_octpath = self.octpath.detach()
+        old_octlevel = self.octlevel.detach()
+        old_grid_pts_key = self.grid_pts_key.detach()
+        old_voxel_count = self.num_voxels
+
+        self._layout_change_in_progress = True
+        try:
+            self.clear_optimizer_states()
+            self._subdivide_attr(kept_idx, subdivide_idx)
+            self._subdivide_voxel_parameters(kept_idx, subdivide_idx)
+            self._subdivide_grid_pts_parameters(kept_idx, subdivide_idx, save_gpu=save_gpu)
+            if renew_states:
+                self.renew_optimizer_states()
+        finally:
+            self._layout_change_in_progress = False
+
+        old_to_new = torch.full(
+            (old_voxel_count,), -1, dtype=torch.long, device=kept_idx.device)
+        old_to_new[kept_idx] = torch.arange(len(kept_idx), device=kept_idx.device)
+        inherited_parent = subdivide_idx.repeat_interleave(8)
+        new_to_old = torch.cat([kept_idx, inherited_parent])
+        exact_new_to_old = torch.cat([
+            kept_idx,
+            torch.full_like(inherited_parent, -1),
+        ])
+        new_is_child = torch.cat([
+            torch.zeros(len(kept_idx), dtype=torch.bool, device=kept_idx.device),
+            torch.ones(len(inherited_parent), dtype=torch.bool, device=kept_idx.device),
+        ])
+        change = LayoutChangeInfo(
+            operation='subdivide',
+            version=self.layout_version + 1,
+            old_signature=old_signature,
+            new_signature=getattr(self, 'signature', None),
+            old_octpath=old_octpath,
+            old_octlevel=old_octlevel,
+            new_octpath=self.octpath.detach(),
+            new_octlevel=self.octlevel.detach(),
+            old_grid_pts_key=old_grid_pts_key,
+            new_grid_pts_key=self.grid_pts_key.detach(),
+            kept_old_indices=kept_idx,
+            subdivided_old_indices=subdivide_idx,
+            old_to_new_voxel=old_to_new,
+            new_to_old_voxel=new_to_old,
+            exact_new_to_old_voxel=exact_new_to_old,
+            new_voxel_is_child=new_is_child,
+            optimizer_renewed=bool(renew_states),
+        )
+        self._notify_layout_change(change)
+        return change
 
     @torch.no_grad()
     def sh_degree_add1(self):
