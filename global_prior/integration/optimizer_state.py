@@ -23,7 +23,7 @@ def _expand_changed_mask(changed: torch.Tensor, target: torch.Tensor) -> torch.T
 @torch.no_grad()
 def damp_adam_state(
     optimizer: torch.optim.Optimizer | None,
-    parameter: torch.nn.Parameter,
+    parameter: torch.Tensor,
     changed: torch.Tensor,
     momentum_keep: float = 0.0,
 ) -> int:
@@ -54,8 +54,8 @@ def damp_adam_state(
 @torch.no_grad()
 def transfer_adam_state_by_key(
     optimizer: torch.optim.Optimizer,
-    old_parameter: torch.nn.Parameter,
-    new_parameter: torch.nn.Parameter,
+    old_parameter: torch.Tensor,
+    new_parameter: torch.Tensor,
     old_keys: torch.Tensor,
     new_keys: torch.Tensor,
 ) -> int:

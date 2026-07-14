@@ -58,7 +58,7 @@ def confidence_fusion(
     ambiguity: torch.Tensor,
     log_variance: torch.Tensor,
 ) -> torch.Tensor:
-    """Fuse learned necessity, local ambiguity, and predicted confidence.
+    r"""Fuse learned necessity, local ambiguity, and predicted confidence.
 
     ``log_variance`` represents :math:`\log \sigma^2`; consequently the plan's
     confidence term :math:`\exp(-\sigma^2)` is evaluated as
@@ -127,12 +127,12 @@ def prepare_grid_correction(
     return grid_delta, grid_gate, coverage
 
 
-def _geometry_parameter(model: Any) -> torch.nn.Parameter:
+def _geometry_parameter(model: Any) -> torch.Tensor:
     parameter = getattr(model, "_geo_grid_pts", None)
     if parameter is None:
         parameter = getattr(model, "geo_grid_logits", None)
-    if not isinstance(parameter, torch.nn.Parameter):
-        raise TypeError("Model must expose _geo_grid_pts as a torch.nn.Parameter")
+    if not torch.is_tensor(parameter) or not parameter.is_floating_point():
+        raise TypeError("Model must expose _geo_grid_pts as a floating-point tensor")
     return parameter
 
 
