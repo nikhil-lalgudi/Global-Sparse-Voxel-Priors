@@ -267,20 +267,27 @@ def update_argparser(parser):
         group = parser.add_argument_group(name)
         for key, value in getattr(cfg, name).items():
             t = type(value)
+            option_strings = (f"--{key}", f"--{name}.{key}")
 
             if t == bool:
-                group.add_argument(f"--{key}", action='store_true' if t else 'store_false')
+                group.add_argument(
+                    *option_strings,
+                    default=value,
+                    type=everytype2bool,
+                    nargs='?',
+                    const=True,
+                )
             elif t == list:
-                group.add_argument(f"--{key}", default=value, type=type(value[0]), nargs="*")
+                group.add_argument(*option_strings, default=value, type=type(value[0]), nargs="*")
             elif t == tuple:
-                group.add_argument(f"--{key}", default=value, type=type(value[0]), nargs=len(value))
+                group.add_argument(*option_strings, default=value, type=type(value[0]), nargs=len(value))
             elif value is None:
                 # ``NoneType`` cannot parse a command-line value.  YACS accepts
                 # a string in place of a null default, which is what checkpoint
                 # overrides need here.
-                group.add_argument(f"--{key}", default=value, type=str)
+                group.add_argument(*option_strings, default=value, type=str)
             else:
-                group.add_argument(f"--{key}", default=value, type=t)
+                group.add_argument(*option_strings, default=value, type=t)
 
 
 def update_config(cfg_files, cmd_lst=[]):

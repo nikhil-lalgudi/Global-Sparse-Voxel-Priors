@@ -106,6 +106,48 @@ def training(args):
     if loaded_iter and args.load_optimizer:
         voxel_model.optimizer_load_iteration(loaded_iter)
 
+    # The learned prior remains a separable, frozen component.  Importing it
+    # lazily preserves the original GeoSVR path when it is disabled.
+    prior_adapter = None
+    state_exporter = None
+    evidence_buffer = None
+    scene_id = os.path.basename(os.path.normpath(cfg.data.source_path)) or "scene"
+    if cfg.global_prior.enabled:
+        if not cfg.global_prior.checkpoint:
+            raise ValueError("global_prior.enabled requires global_prior.checkpoint")
+        from global_prior.integration.adapter import GeoSVRPriorAdapter
+
+        prior_adapter = GeoSVRPriorAdapter.from_checkpoint(
+            cfg.global_prior.checkpoint,
+            cfg.global_prior,
+            device=voxel_model._geo_grid_pts.device,
+            log_path=os.path.join(cfg.model.model_path, "global_prior", "updates.jsonl"),
+        )
+        prior_adapter.register_with_model(voxel_model)
+        state_exporter = prior_adapter.exporter
+        evidence_buffer = prior_adapter.evidence
+        print(
+            f"[GLOBAL PRIOR] checkpoint={cfg.global_prior.checkpoint} "
+            f"mode={cfg.global_prior.mode}"
+        )
+    elif args.export_voxel_states:
+        from global_prior.integration.evidence import EvidenceBuffer
+        from global_prior.integration.exporter import VoxelStateExporter
+
+        evidence_buffer = EvidenceBuffer()
+        identity = torch.cat([voxel_model.octpath.long(), voxel_model.octlevel.long()], dim=1)
+        evidence_buffer.initialize(
+            identity,
+            signature=getattr(voxel_model, "signature", None),
+            device=identity.device,
+        )
+        if hasattr(voxel_model, "register_layout_change_callback"):
+            voxel_model.register_layout_change_callback(evidence_buffer)
+        state_exporter = VoxelStateExporter(
+            coarse_level_offset=cfg.global_prior.coarse_level_offset,
+            evidence=evidence_buffer,
+        )
+
     # Init lr warmup scheduler
     if first_iter <= cfg.optimizer.n_warmup:
         rate = max(first_iter - 1, 0) / cfg.optimizer.n_warmup
@@ -121,8 +163,13 @@ def training(args):
             cfg.procedure.subdivide_every
         )
     )
-    subdivide_scale = cfg.procedure.subdivide_target_scale ** (1 / remain_subdiv_times)
-    subdivide_prop = max(0, (subdivide_scale - 1) / 7)
+    # A resumed run may be past the final subdivision checkpoint.
+    subdivide_scale = (
+        cfg.procedure.subdivide_target_scale ** (1 / remain_subdiv_times)
+        if remain_subdiv_times > 0
+        else 1.0
+    )
+    subdivide_prop = max(0, (subdivide_scale - 1) / 7) if remain_subdiv_times > 0 else 0.0
     print(f"Subdiv: times={remain_subdiv_times:2d} scale-each-time={subdivide_scale*100:.1f}% prop={subdivide_prop*100:.1f}%")
 
     # Some other initialization
@@ -181,6 +228,7 @@ def training(args):
     ema_pixel_for_log = 0.0
     ema_photo_for_log = 0.0
     ema_depth_for_log = 0.0
+    last_prior_stats = None
     iter_rng = range(first_iter, cfg.procedure.n_iter+1)
     progress_bar = tqdm(iter_rng, desc="Training", ascii=True)
     for iteration in iter_rng:
@@ -255,6 +303,11 @@ def training(args):
         # Render
         render_pkg = voxel_model.render(cam, **tr_render_opt)
         render_image = render_pkg['color']
+        if prior_adapter is not None:
+            prior_adapter.record_render_statistics(render_pkg)
+        elif evidence_buffer is not None and torch.is_tensor(render_pkg.get('max_w')):
+            if render_pkg['max_w'].numel() == evidence_buffer.size:
+                evidence_buffer.update({'max_w': render_pkg['max_w'].reshape(-1, 1)})
         
         # Loss
         mse = loss_utils.l2_loss(render_image, gt_image)
@@ -338,6 +391,10 @@ def training(args):
             iteration <= cfg.procedure.subdivide_until)
         if need_stat:
             voxel_model.subdiv_meta += voxel_model._subdiv_p.grad
+            if evidence_buffer is not None and voxel_model.subdiv_meta.shape[0] == evidence_buffer.size:
+                evidence_buffer.update({
+                    'subdivision_priority': voxel_model.subdiv_meta.detach()
+                })
 
         ######################################################
         # Start adaptive voxels pruning and subdividing
@@ -359,6 +416,12 @@ def training(args):
 
         if need_pruning or need_subdividing:
             stat_pkg = voxel_model.compute_training_stat(camera_lst=tr_cams)
+            if evidence_buffer is not None:
+                evidence_buffer.update({
+                    'max_w': stat_pkg['max_w'],
+                    'min_interval': stat_pkg['min_samp_interval'],
+                    'visibility_count': stat_pkg['view_cnt'],
+                })
             torch.cuda.empty_cache()
         
         if need_pruning:
@@ -451,6 +514,11 @@ def training(args):
                 tr_render_opt['ss'] = np.random.uniform(cfg.regularizer.voxel_dropout_min, tr_render_opt['ss'])
                 
         render_pkg = voxel_model.render(cam, **tr_render_opt)
+        if prior_adapter is not None:
+            prior_adapter.record_render_statistics(render_pkg)
+        elif evidence_buffer is not None and torch.is_tensor(render_pkg.get('max_w')):
+            if render_pkg['max_w'].numel() == evidence_buffer.size:
+                evidence_buffer.update({'max_w': render_pkg['max_w'].reshape(-1, 1)})
         
         reg_loss = torch.tensor(0.0, requires_grad=True).cuda()
         
@@ -637,6 +705,14 @@ def training(args):
                             ncc_loss = ncc.mean()
                             reg_loss += ncc_weight * ncc_loss         
         
+        if prior_adapter is not None and cfg.global_prior.mode == 'regularization':
+            global_prior_loss = prior_adapter.regularization_loss(
+                voxel_model,
+                scene_id=scene_id,
+                iteration=iteration,
+            )
+            reg_loss += global_prior_loss
+
         # Backward to get gradient of current iteration
         voxel_model.optimizer.zero_grad(set_to_none=True)
         # if iteration > cfg.regularizer.multi_view_weight_from_iter:
@@ -644,7 +720,46 @@ def training(args):
         reg_loss.backward()
 
         # Optimizer step
-        voxel_model.optimizer.step()        
+        voxel_model.optimizer.step()
+
+        # Periodic Mode-A correction runs only after both GeoSVR optimizer
+        # steps and after any adaptive layout mutation has completed.
+        if prior_adapter is not None:
+            prior_stats = prior_adapter.maybe_apply(
+                voxel_model,
+                scene_id=scene_id,
+                iteration=iteration,
+            )
+            if prior_stats is not None:
+                last_prior_stats = prior_stats
+
+        # Explicit opt-in avoids making baseline runs write large scene caches.
+        if (
+            args.export_voxel_states
+            and state_exporter is not None
+            and iteration in cfg.global_prior.export_iterations
+        ):
+            export_stat = voxel_model.compute_training_stat(camera_lst=tr_cams)
+            if evidence_buffer is not None:
+                evidence_buffer.update({
+                    'max_w': export_stat['max_w'],
+                    'min_interval': export_stat['min_samp_interval'],
+                    'visibility_count': export_stat['view_cnt'],
+                })
+            export_dir = args.voxel_state_output or os.path.join(
+                cfg.model.model_path, "voxel_states"
+            )
+            export_path = os.path.join(
+                export_dir, f"{scene_id}_iter{iteration:06d}.pt"
+            )
+            state_exporter.export(
+                voxel_model,
+                export_path,
+                scene_id=scene_id,
+                iteration=iteration,
+                metadata={'num_cameras': len(tr_cams)},
+            )
+            print(f"[VOXEL EXPORT] {export_path}")
         
         
 
@@ -676,6 +791,9 @@ def training(args):
                     # "depth": f"{ema_depth_for_log:.5f}",
                     "psnr": f"{ema_psnr_for_log:.2f}",
                 }
+                if last_prior_stats is not None:
+                    pb_text["prior_g"] = f"{last_prior_stats.gate_mean:.3f}"
+                    pb_text["prior_d"] = f"{last_prior_stats.delta_abs_mean:.4f}"
                 progress_bar.set_postfix(pb_text)
                 progress_bar.update(10)
             if iteration == cfg.procedure.n_iter:
@@ -870,6 +988,16 @@ if __name__ == "__main__":
     parser.add_argument("--load_optimizer", action='store_true')
     parser.add_argument("--save_optimizer", action='store_true')
     parser.add_argument("--save_quantized", action='store_true')
+    parser.add_argument(
+        "--export_voxel_states",
+        action='store_true',
+        help="Export configured post-adaptation iterations for prior training",
+    )
+    parser.add_argument(
+        "--voxel_state_output",
+        default=None,
+        help="Override the default <model_path>/voxel_states export directory",
+    )
     args, cmd_lst = parser.parse_known_args()
 
     # Update config from files and command line
