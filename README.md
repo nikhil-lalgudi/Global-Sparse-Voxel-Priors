@@ -1,3 +1,65 @@
+# Learning Global Sparse-Voxel Priors for Robust Surface Reconstruction
+
+This research fork extends GeoSVR with a hierarchical, scene-level prior over
+adaptive sparse voxels. The prior pools fine voxel tokens to tractable global
+octree tokens, broadcasts nonlocal context, predicts bounded shared-grid density
+corrections, and applies them through learned uncertainty/ambiguity gates.
+
+The implementation is split deliberately:
+
+- `global_prior/` contains CPU-testable data, graph, model, loss, export, and
+  correction code;
+- the original GeoSVR renderer remains under `src/`, `cuda/`, and the root
+  training/evaluation entry points;
+- `cfg/global_prior/` and `cfg/corruption/` define the planned MVP, local
+  baseline, full model, integration modes, and controlled benchmarks;
+- `tests/` validates shared-grid aggregation, octree identity, graph behavior,
+  correction bounds, adaptive layouts, determinism, models, and losses.
+
+For the standalone prior environment:
+
+```bash
+conda env create -f environment_prior.yml
+conda activate global-sparse-voxel-priors
+python -m pip install -e .
+python -m pytest -q
+```
+
+For a full GeoSVR reconstruction, use the upstream CUDA environment below and
+install the custom rasterizer. The renderer is CUDA-only; export, prior training,
+and synthetic tests do not import it.
+
+Core workflow:
+
+```bash
+python tools/export_voxel_states.py \
+  --model_path outputs/geosvr/scan24 \
+  --iterations 5000 8000 12000 16000 20000 \
+  --output_dir data/voxel_states/scan24
+
+python tools/build_teacher_targets.py \
+  --input_dir data/voxel_states/scan24 \
+  --teacher_iteration 20000 \
+  --output_dir data/voxel_pairs/scan24
+
+python -m global_prior.train_prior --config cfg/global_prior/train_mvp.yaml
+python -m global_prior.evaluate_prior \
+  --config cfg/global_prior/train_mvp.yaml \
+  --checkpoint checkpoints/global_prior/mvp/best.pt
+```
+
+The current implementation status and benchmark-dependent go/no-go checks are
+reported by `tools/check_go_no_go.py`. No benchmark result is claimed without a
+recorded run manifest and source artifacts.
+
+This repository is research/evaluation-only under the included NVIDIA SVRaster
+license and also retains `LICENSE_inria.md`. See `THIRD_PARTY_NOTICES.md` and
+`UPSTREAM_GEOSVR.md` before redistribution.
+
+---
+
+## Upstream GeoSVR documentation
+
 <p align="center">
 
 <h1 align="center">GeoSVR: Taming Sparse Voxels for Geometrically Accurate Surface Reconstruction</h1>
