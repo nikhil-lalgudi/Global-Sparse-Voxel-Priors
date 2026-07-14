@@ -89,9 +89,16 @@ class EvidenceBuffer:
                 raise ValueError(f"Statistic {name!r} does not match selected indices")
             was_valid = self.valid[name][indices]
             prior = self.values[name][indices]
-            blended = torch.where(was_valid, keep * prior + (1.0 - keep) * observed, observed)
-            self.values[name][indices] = blended
-            self.valid[name][indices] = torch.isfinite(observed)
+            finite = torch.isfinite(observed)
+            safe_observed = torch.where(finite, observed, torch.zeros_like(observed))
+            blended = torch.where(
+                was_valid,
+                keep * prior + (1.0 - keep) * safe_observed,
+                safe_observed,
+            )
+            self.values[name][indices] = torch.where(finite, blended, prior)
+            # A missing observation does not erase a valid historical EMA.
+            self.valid[name][indices] = was_valid | finite
 
     def on_layout_change(
         self,

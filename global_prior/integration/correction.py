@@ -191,9 +191,12 @@ def frozen_prior_regularization(
     grid_delta: torch.Tensor,
     grid_gate: torch.Tensor,
     reduction: str = "mean",
+    *,
+    grid_delta_is_gated: bool = True,
 ) -> torch.Tensor:
-    target = (current_grid_logits + grid_delta).detach()
-    loss = grid_gate.detach() * (current_grid_logits - target).abs()
+    effective_delta = grid_delta if grid_delta_is_gated else grid_gate * grid_delta
+    target = (current_grid_logits + effective_delta).detach()
+    loss = (current_grid_logits - target).abs()
     if reduction == "mean":
         return loss.mean()
     if reduction == "sum":
