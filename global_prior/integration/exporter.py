@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from global_prior.data.scene_format import VoxelScene
+from global_prior.graph.octree_graph import build_octree_graph
 
 from .evidence import DEFAULT_EVIDENCE_FIELDS, EvidenceBuffer
 from .octree_codec import (
@@ -380,18 +381,24 @@ class VoxelStateExporter:
         token_evidence = self.evidence.tensor().to(centers)
         evidence_valid = self.evidence.validity_tensor().to(centers.device)
 
-        parent_index, coarse_index = _hierarchy_maps(
+        _, coarse_index = _hierarchy_maps(
             octpath, octlevel, self.coarse_level_offset
         )
-        edge_index, edge_type, edge_attr = _fallback_graph(
+        graph = build_octree_graph(
             octpath,
             octlevel,
             centers,
             sizes,
-            analytic_normal,
-            center_density,
-            parent_index,
+            normals=analytic_normal,
+            corner_logits=corner_logits,
+            # Same-level KNN is quadratic within large adaptive levels. Face
+            # neighbors are the deadline-safe MVP; KNN and structural matches
+            # remain explicit opt-ins in build_octree_graph.
+            knn_k=0,
+            include_structural=False,
         )
+        parent_index = graph.parent_index
+        edge_index, edge_type, edge_attr = graph.edge_index, graph.edge_type, graph.edge_attr
 
         evidence_name_to_index = {name: index for index, name in enumerate(self.evidence.fields)}
         def evidence_has(name: str) -> torch.Tensor:
@@ -411,14 +418,33 @@ class VoxelStateExporter:
             surface_candidate = torch.where(has_weight, observed_weight > 1e-3, alpha_proxy > 1e-3)
         else:
             surface_candidate = alpha_proxy > 1e-3
-        inside_bound = _tensor_attr(model, "inside_bound", required=False)
+        inside_bound = _tensor_attr(model, "inside_mask", "inside_bound", required=False)
         if inside_bound is None or inside_bound.numel() != num_voxels:
-            inside_bound_mask = torch.ones(num_voxels, 1, dtype=torch.bool, device=centers.device)
+            inside_extent = _tensor_attr(model, "inside_extent", required=False)
+            if inside_extent is None:
+                inside_bound_mask = torch.ones(
+                    num_voxels, 1, dtype=torch.bool, device=centers.device
+                )
+            else:
+                half_extent = 0.5 * inside_extent.reshape(-1).to(centers)
+                if half_extent.numel() == 1:
+                    half_extent = half_extent.expand(3)
+                elif half_extent.numel() != 3:
+                    raise ValueError("inside_extent must be scalar or have three values")
+                inside_bound_mask = (
+                    (centers > scene_center.reshape(3) - half_extent)
+                    & (centers < scene_center.reshape(3) + half_extent)
+                ).all(dim=-1, keepdim=True)
         else:
             inside_bound_mask = inside_bound.reshape(num_voxels, 1).to(dtype=torch.bool)
+        evidence_mask_names = tuple(
+            f"has_evidence_{name}" for name in self.evidence.fields
+        )
         valid_masks = torch.cat(
             [
-                torch.isfinite(analytic_normal).all(-1, keepdim=True),
+                evidence_valid,
+                torch.isfinite(analytic_normal).all(-1, keepdim=True)
+                & (torch.linalg.vector_norm(analytic_normal, dim=-1, keepdim=True) > 1e-8),
                 evidence_has("depth_residual"),
                 evidence_has("multiview_reprojection_error"),
                 evidence_has("visibility_count"),
@@ -466,7 +492,7 @@ class VoxelStateExporter:
             voxel_normals=analytic_normal.float(),
             edge_type=edge_type.long(),
             evidence_names=tuple(self.evidence.fields),
-            mask_names=VALID_MASK_NAMES,
+            mask_names=evidence_mask_names + VALID_MASK_NAMES,
             metadata={
                 "exporter": "global_prior.integration.VoxelStateExporter",
                 "coarse_level_offset": self.coarse_level_offset,

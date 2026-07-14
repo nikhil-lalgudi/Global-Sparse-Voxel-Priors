@@ -246,6 +246,7 @@ cfg.global_prior = CfgNode(dict(
     use_photo_stats = True,
     use_depth_stats = True,
     use_multiview_stats = True,
+    num_cameras = 0,
     export_iterations = [5000, 8000, 12000, 16000, 20000],
 ))
 

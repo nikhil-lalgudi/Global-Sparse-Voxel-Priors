@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -16,20 +17,34 @@ from .outputs import VoxelPriorOutput
 from .token_encoder import TokenEncoder
 
 
-def extract_fusion_inputs(batch: Any, reference: Tensor) -> tuple[Tensor | None, Tensor | None]:
+def extract_fusion_inputs(
+    batch: Any, reference: Tensor
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     """Extract explicit ambiguity or the five Section 12 evidence values."""
 
     if reference.shape[0] == 0:
-        return None, None
+        return None, None, None
     local_ambiguity = get_field(batch, "local_ambiguity", None)
     if local_ambiguity is not None:
-        return as_column(local_ambiguity, name="local_ambiguity").to(reference), None
+        return as_column(local_ambiguity, name="local_ambiguity").to(reference), None, None
     evidence = get_field(batch, "ambiguity_evidence", None)
     if evidence is not None:
-        return None, evidence.to(reference)
+        evidence_valid = get_field(batch, "ambiguity_evidence_valid", None)
+        return (
+            None,
+            evidence.to(reference),
+            None
+            if evidence_valid is None
+            else evidence_valid.to(device=reference.device, dtype=torch.bool),
+        )
 
     aliases = (
-        ("photometric_residual", "photo_residual", "photometric_residual_mean"),
+        (
+            "photometric_residual",
+            "photo_residual",
+            "photo_residual_mean",
+            "photometric_residual_mean",
+        ),
         ("depth_disagreement", "monocular_depth_disagreement", "depth_residual"),
         (
             "multiview_error",
@@ -48,13 +63,17 @@ def extract_fusion_inputs(batch: Any, reference: Tensor) -> tuple[Tensor | None,
     feature_names = tuple(get_field(batch, "feature_names", ()) or ())
     voxel_features = get_field(batch, "voxel_features", None)
     columns: list[Tensor] = []
+    validity_columns: list[Tensor] = []
     found = False
+    masks = get_field(batch, "masks", {}) or {}
     for column_index, names in enumerate(aliases):
         value = None
+        selected_name = None
         for name in names:
             value = get_field(batch, name, None)
             if value is not None:
                 found = True
+                selected_name = name
                 break
             if voxel_features is not None and feature_names:
                 qualified = f"evidence.{name}"
@@ -64,6 +83,7 @@ def extract_fusion_inputs(batch: Any, reference: Tensor) -> tuple[Tensor | None,
                     continue
                 value = voxel_features[:, feature_index : feature_index + 1]
                 found = True
+                selected_name = name
                 break
         # Coarse levels are intrinsically less certain. If an explicit level
         # uncertainty was not exported, normalize this signal within each
@@ -87,12 +107,58 @@ def extract_fusion_inputs(batch: Any, reference: Tensor) -> tuple[Tensor | None,
                             level_max - level_min
                         ).clamp_min(1.0)
                 found = True
+                selected_name = "level_uncertainty"
+        validity = None
+        if value is not None and column_index == 3:
+            validity = torch.ones(reference.shape[0], 1, dtype=torch.bool, device=reference.device)
+        elif value is not None:
+            validity_names = [
+                *(f"has_evidence_{name}" for name in names),
+                *(f"evidence_valid_{name}" for name in names),
+            ]
+            if column_index == 1:
+                validity_names.append("has_depth_prior")
+            elif column_index == 2:
+                validity_names.append("has_multiview")
+            elif column_index == 4:
+                validity_names.append("has_visibility")
+            if isinstance(masks, dict):
+                validity = next(
+                    (masks[name] for name in validity_names if name in masks), None
+                )
+            if validity is None and selected_name is not None:
+                validity = torch.isfinite(as_column(value, name=selected_name))
+            hidden_name = (
+                "masked_photometric"
+                if column_index in {0, 2}
+                else "masked_depth"
+                if column_index == 1
+                else None
+            )
+            if hidden_name is not None and isinstance(masks, dict):
+                hidden = masks.get(hidden_name)
+                if hidden is not None:
+                    observed = as_column(validity, name=f"{names[0]}_valid").bool()
+                    validity = observed & ~as_column(
+                        hidden, name=hidden_name
+                    ).to(device=observed.device, dtype=torch.bool)
         columns.append(
             reference.new_zeros(reference.shape[0], 1)
             if value is None
             else as_column(value, name=names[0]).to(reference)
         )
-    return (None, torch.cat(columns, dim=-1)) if found else (None, None)
+        validity_columns.append(
+            torch.zeros(reference.shape[0], 1, dtype=torch.bool, device=reference.device)
+            if validity is None
+            else as_column(validity, name=f"{names[0]}_valid").to(
+                device=reference.device, dtype=torch.bool
+            )
+        )
+    return (
+        (None, torch.cat(columns, dim=-1), torch.cat(validity_columns, dim=-1))
+        if found
+        else (None, None, None)
+    )
 
 
 def extract_base_normal(batch: Any, reference: Tensor) -> Tensor | None:
@@ -129,6 +195,7 @@ class GlobalSparseVoxelPrior(nn.Module):
         predict_normals: bool = False,
         dropout: float = 0.0,
         confidence_fusion: str = "full",
+        ambiguity_coefficients: Sequence[float] | None = None,
     ) -> None:
         super().__init__()
         if input_dim is None:
@@ -175,7 +242,10 @@ class GlobalSparseVoxelPrior(nn.Module):
             predict_normals=predict_normals,
             dropout=dropout,
         )
-        self.confidence_fusion = ConfidenceFusion(confidence_fusion)
+        self.confidence_fusion = ConfidenceFusion(
+            confidence_fusion,
+            ambiguity_coefficients=ambiguity_coefficients,
+        )
 
     def encode(self, batch: Any) -> tuple[Tensor, GlobalContextOutput]:
         local = self.pre_local(self.token_encoder(batch), batch)
@@ -190,12 +260,15 @@ class GlobalSparseVoxelPrior(nn.Module):
         delta, learned_gate, log_variance, normal = self.heads(
             latent, extract_base_normal(batch, latent)
         )
-        local_ambiguity, evidence = extract_fusion_inputs(batch, learned_gate)
+        local_ambiguity, evidence, evidence_valid = extract_fusion_inputs(
+            batch, learned_gate
+        )
         fused_gate, confidence, ambiguity = self.confidence_fusion(
             learned_gate,
             log_variance,
             local_ambiguity=local_ambiguity,
             evidence=evidence,
+            evidence_valid=evidence_valid,
         )
         return VoxelPriorOutput(
             voxel_corner_delta=delta,

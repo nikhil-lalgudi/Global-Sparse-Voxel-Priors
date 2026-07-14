@@ -47,7 +47,6 @@ def _identity(scene: VoxelScene) -> list[tuple[int, int]]:
         for path, level in zip(
             scene.paths.detach().cpu().tolist(),
             scene.levels.detach().cpu().tolist(),
-            strict=True,
         )
     ]
 

@@ -1,0 +1,21 @@
+name: illumination_l3
+severity: 3
+corruptions:
+  - type: exposure
+    stops: [-1.5, 1.5]
+    probability: 0.9
+  - type: gamma
+    range: [0.6, 1.8]
+    probability: 0.85
+  - type: white_balance
+    range: [0.65, 1.35]
+    probability: 0.8
+  - type: contrast
+    range: [0.1, 0.5]
+    probability: 0.75
+  - type: spatial_shadow
+    strength: [0.35, 0.7]
+    probability: 0.8
+  - type: specular_overlay
+    amplitude: [0.1, 0.35]
+    probability: 0.65

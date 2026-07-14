@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import torch
@@ -35,6 +36,7 @@ from .config import ExperimentConfig, dump_config, load_config
 from .losses import (
     ComposedPriorLoss,
     PriorLossWeights,
+    aggregate_corner_predictions,
     correction_necessity_target,
     gather_grid_corners,
     grid_prediction_from_voxels,
@@ -73,6 +75,17 @@ def _clone_batch(batch: Any) -> Any:
     return copy.deepcopy(batch)
 
 
+def _normalization_density_scale(stats: Any | None) -> float:
+    if stats is None:
+        return 1.0
+    value = getattr(stats, "density_std", None)
+    if value is None and isinstance(stats, Mapping):
+        value = stats.get("density_std")
+    if value is None:
+        return 1.0
+    return float(torch.as_tensor(value).detach().cpu())
+
+
 def resolve_model_kind(config: ExperimentConfig) -> str:
     requested = str(config.metadata.get("model_kind", "")).lower()
     if requested:
@@ -103,6 +116,7 @@ def model_constructor_kwargs(
         "predict_normals": model.auxiliary_normal,
         "dropout": model.dropout,
         "confidence_fusion": str(config.metadata.get("confidence_fusion", "full")),
+        "ambiguity_coefficients": tuple(config.global_prior.ambiguity_coefficients),
     }
     if kind == "global":
         kwargs = {
@@ -411,6 +425,7 @@ def make_training_pair(
     generator: torch.Generator,
     *,
     structured_mask_in_dataset: bool = False,
+    state_corruption_in_dataset: bool = False,
 ) -> tuple[Any, Any | None]:
     """Apply structured masking and reproducible corruption augmentation."""
 
@@ -425,7 +440,7 @@ def make_training_pair(
             _clone_batch(batch), _structured_voxel_mask(batch, config, generator), config
         )
     )
-    primary = _corrupt_state(masked, config, generator)
+    primary = masked if state_corruption_in_dataset else _corrupt_state(masked, config, generator)
     if config.loss.lambda_inv <= 0:
         return primary, None
     # Both variants share geometry/masking; only appearance/evidence differs.
@@ -496,6 +511,7 @@ def train_one_epoch(
     start_batch: int = 0,
     max_steps: int | None = None,
     structured_mask_in_dataset: bool = False,
+    state_corruption_in_dataset: bool = False,
 ) -> EpochResult:
     model.train()
     tracker = MetricTracker()
@@ -515,6 +531,7 @@ def train_one_epoch(
                 config,
                 augmentation_generator,
                 structured_mask_in_dataset=structured_mask_in_dataset,
+                state_corruption_in_dataset=state_corruption_in_dataset,
             )
         batch = move_to_device(batch, device)
         paired = move_to_device(paired, device) if paired is not None else None
@@ -571,29 +588,71 @@ def train_one_epoch(
 
 
 class ValidationAccumulator:
-    def __init__(self) -> None:
+    def __init__(self, *, density_scale: float = 1.0) -> None:
+        self.density_scale = float(density_scale)
         self.grid_error_sum = 0.0
         self.grid_count = 0
+        self.surface_error_sum = 0.0
+        self.surface_weight_sum = 0.0
+        self.normal_error_sum = 0.0
+        self.normal_count = 0
+        self.masked_baseline_error_sum = 0.0
+        self.masked_prediction_error_sum = 0.0
+        self.masked_grid_count = 0
+        self.correction_abs_sum = 0.0
+        self.correction_count = 0
+        self.latency_ms: list[float] = []
         self.gate_scores: list[Tensor] = []
         self.gate_labels: list[Tensor] = []
         self.log_variances: list[Tensor] = []
         self.voxel_errors: list[Tensor] = []
         self.losses = MetricTracker()
 
-    def update(self, output: Any, batch: Any, components: Mapping[str, Tensor], gate_tau: float) -> None:
+    def update(
+        self,
+        output: Any,
+        batch: Any,
+        components: Mapping[str, Tensor],
+        gate_tau: float,
+        surface_tau: float,
+        latency_ms: float = 0.0,
+    ) -> None:
         prediction, _, coverage = grid_prediction_from_voxels(output, batch)
         target = _get(batch, "target_grid_logits").to(prediction)
         valid = coverage > 0
         target_mask = _get(batch, "target_grid_mask")
         if target_mask is not None:
             valid &= target_mask.reshape_as(valid).to(valid.device).bool()
-        error = (prediction - target).abs()
+        error = (prediction - target).abs() * self.density_scale
         self.grid_error_sum += float(error[valid].sum().detach().cpu())
         self.grid_count += int(valid.sum())
+        voxel_surface = (_get(batch, "masks", {}) or {}).get(
+            "is_surface_candidate"
+        )
+        if voxel_surface is not None:
+            voxel_surface = voxel_surface.reshape(-1, 1).to(target)
+            surface_weight, _ = aggregate_corner_predictions(
+                voxel_surface.expand(-1, 8),
+                torch.ones_like(voxel_surface),
+                _get(batch, "vox_key"),
+                target.shape[0],
+            )
+            surface_weight = surface_weight.clamp(0.0, 1.0)
+        else:
+            surface_weight = torch.exp(-target.abs() / max(surface_tau, 1e-8))
+        self.surface_error_sum += float(
+            (error[valid] * surface_weight[valid]).sum().detach().cpu()
+        )
+        self.surface_weight_sum += float(surface_weight[valid].sum().detach().cpu())
 
         input_corner, input_valid = gather_grid_corners(_get(batch, "input_grid_logits"), _get(batch, "vox_key"))
         target_corner, target_valid = gather_grid_corners(target, _get(batch, "vox_key"))
         corner_valid = input_valid & target_valid
+        if target_mask is not None:
+            target_corner_mask, mask_links_valid = gather_grid_corners(
+                target_mask.to(target), _get(batch, "vox_key")
+            )
+            corner_valid &= mask_links_valid & target_corner_mask.bool()
         gate_target = correction_necessity_target(
             input_corner, target_corner, tau=gate_tau, corner_mask=corner_valid
         )
@@ -609,12 +668,89 @@ class ValidationAccumulator:
         ).sum(dim=-1, keepdim=True) / corner_valid.sum(dim=-1, keepdim=True).clamp_min(1)
         self.log_variances.append(_get(output, "log_variance")[voxel_valid].detach().float().cpu())
         self.voxel_errors.append(per_voxel_error[voxel_valid].detach().float().cpu())
+        effective_gate = _get(output, "fused_gate")
+        if effective_gate is None:
+            effective_gate = predicted_gate
+        effective_delta = _get(output, "voxel_corner_delta") * effective_gate
+        self.correction_abs_sum += float(
+            (effective_delta.abs() * self.density_scale).sum().detach().cpu()
+        )
+        self.correction_count += effective_delta.numel()
+        training_mask = (_get(batch, "masks", {}) or {}).get("training_mask")
+        if training_mask is not None:
+            masked_voxels = training_mask.reshape(-1).bool().to(corner_valid.device)
+            masked_grid = torch.zeros_like(valid)
+            masked_keys = _get(batch, "vox_key")[masked_voxels].reshape(-1).long()
+            masked_keys = masked_keys[
+                (masked_keys >= 0) & (masked_keys < masked_grid.shape[0])
+            ]
+            if masked_keys.numel():
+                masked_grid[torch.unique(masked_keys), 0] = True
+            selected_grid = masked_grid & valid
+            if selected_grid.any():
+                self.masked_baseline_error_sum += float(
+                    (
+                        (_get(batch, "input_grid_logits").to(target) - target).abs()
+                        * self.density_scale
+                    )[selected_grid]
+                    .sum()
+                    .detach()
+                    .cpu()
+                )
+                self.masked_prediction_error_sum += float(
+                    (error[selected_grid])
+                    .sum()
+                    .detach()
+                    .cpu()
+                )
+                self.masked_grid_count += int(selected_grid.sum())
+        predicted_normal = _get(output, "auxiliary_normal")
+        target_normal = _get(batch, "target_normals")
+        if predicted_normal is not None and target_normal is not None:
+            normal_valid = _get(batch, "target_normal_mask")
+            if normal_valid is None:
+                normal_valid = torch.isfinite(target_normal).all(dim=-1)
+            normal_valid = normal_valid.reshape(-1).bool().to(predicted_normal.device)
+            if normal_valid.any():
+                prediction_unit = torch.nn.functional.normalize(
+                    predicted_normal[normal_valid], dim=-1, eps=1e-8
+                )
+                target_unit = torch.nn.functional.normalize(
+                    target_normal[normal_valid].to(predicted_normal), dim=-1, eps=1e-8
+                )
+                angle = torch.rad2deg(
+                    torch.acos((prediction_unit * target_unit).sum(-1).clamp(-1, 1))
+                )
+                self.normal_error_sum += float(angle.sum().detach().cpu())
+                self.normal_count += angle.numel()
+        self.latency_ms.append(float(latency_ms))
         self.losses.update({f"val/{name}": value for name, value in components.items()})
 
     def compute(self) -> dict[str, float]:
         result = self.losses.compute()
         result["val/grid_mae"] = (
             self.grid_error_sum / self.grid_count if self.grid_count else float("nan")
+        )
+        result["val/surface_weighted_grid_mae"] = (
+            self.surface_error_sum / self.surface_weight_sum
+            if self.surface_weight_sum
+            else float("nan")
+        )
+        result["val/normal_angular_error_degrees"] = (
+            self.normal_error_sum / self.normal_count if self.normal_count else float("nan")
+        )
+        result["val/masked_region_recovery"] = (
+            1.0 - self.masked_prediction_error_sum / self.masked_baseline_error_sum
+            if self.masked_grid_count and self.masked_baseline_error_sum > 0
+            else float("nan")
+        )
+        result["val/correction_abs_mean"] = (
+            self.correction_abs_sum / self.correction_count
+            if self.correction_count
+            else float("nan")
+        )
+        result["val/inference_latency_ms"] = (
+            sum(self.latency_ms) / len(self.latency_ms) if self.latency_ms else float("nan")
         )
         scores = torch.cat(self.gate_scores) if self.gate_scores else torch.empty(0)
         labels = torch.cat(self.gate_labels) if self.gate_labels else torch.empty(0, dtype=torch.bool)
@@ -638,21 +774,46 @@ def evaluate_loader(
     device: torch.device,
     precision: PrecisionPolicy,
     gate_tau: float,
+    density_scale: float = 1.0,
 ) -> dict[str, float]:
     model.eval()
-    accumulator = ValidationAccumulator()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    accumulator = ValidationAccumulator(density_scale=density_scale)
     seen = 0
     for raw in loader:
         batch, _ = split_paired_batch(raw)
         batch = move_to_device(batch, device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        started = time.perf_counter()
         with precision.context(device):
             output = model(batch)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        with precision.context(device):
             components = loss_fn(output, batch)
-        accumulator.update(output, batch, components, gate_tau)
+        accumulator.update(
+            output,
+            batch,
+            components,
+            gate_tau,
+            loss_fn.surface_tau,
+            latency_ms,
+        )
         seen += 1
     if seen == 0:
         raise ValueError("validation loader contains no batches")
-    return accumulator.compute()
+    result = accumulator.compute()
+    result["val/model_memory_mb"] = sum(
+        parameter.numel() * parameter.element_size() for parameter in model.parameters()
+    ) / (1024.0**2)
+    if device.type == "cuda":
+        result["val/peak_cuda_memory_mb"] = torch.cuda.max_memory_allocated(device) / (
+            1024.0**2
+        )
+    return result
 
 
 def _append_jsonl(path: Path, payload: Mapping[str, Any]) -> None:
@@ -755,6 +916,29 @@ def _discover_files(directories: Sequence[str]) -> list[Path]:
     return files
 
 
+def _validate_disjoint_scene_splits(
+    train_files: Sequence[Path],
+    val_files: Sequence[Path],
+    *,
+    allow_overlap: bool = False,
+) -> None:
+    """Reject scene-identity leakage outside the explicit one-scene overfit phase."""
+
+    if allow_overlap:
+        return
+    from .data.scene_format import VoxelScene
+
+    train_ids = {VoxelScene.load(path).scene_id for path in train_files}
+    val_ids = {VoxelScene.load(path).scene_id for path in val_files}
+    overlap = sorted(train_ids & val_ids)
+    if overlap:
+        raise ValueError(
+            "training and validation splits share scene identities "
+            f"{overlap}; use disjoint scenes or set training.overfit=true for the "
+            "explicit one-scene diagnostic"
+        )
+
+
 def _construct_dataset(
     dataset_type: type[Dataset[Any]],
     files: Sequence[Path],
@@ -782,7 +966,12 @@ def _construct_dataset(
         # Mask indicators are part of the checkpointed canonical schema; clean
         # samples provide the same columns filled with zero.
         kwargs["append_mask_indicators"] = True
-    if training and config.masking.enabled and "masking_config" in parameters:
+    if "fixed_augmentations" in parameters:
+        kwargs["fixed_augmentations"] = bool(training and config.training.overfit)
+    use_masks = config.masking.enabled and (
+        training or config.masking.validation_enabled
+    )
+    if use_masks and "masking_config" in parameters:
         from .data.masking import MaskingConfig as DataMaskingConfig
 
         family_aliases = {"high_photo_residual": "high_photometric_residual"}
@@ -799,6 +988,32 @@ def _construct_dataset(
         )
         if "masking_probability" in parameters:
             kwargs["masking_probability"] = config.masking.probability
+    if training and config.state_corruption.enabled and "geometry_corruption" in parameters:
+        from .data.corruption import GeometryCorruptionConfig
+
+        values = config.state_corruption
+        severity_scale = (1.0, 1.75, 2.5)[values.severity - 1]
+        kwargs["geometry_corruption"] = GeometryCorruptionConfig(
+            severity=values.severity,
+            density_noise=values.density_noise_std > 0,
+            normal_perturbation=values.normal_noise_degrees > 0,
+            drop_local_neighbors=values.neighbor_drop_probability > 0,
+            coarsen_branches=values.coarsen_branches,
+            remove_appearance=values.appearance_drop_probability > 0,
+            perturb_depth_disagreement=values.evidence_noise_std > 0,
+            incomplete_subdivision=values.incomplete_subdivision,
+            density_noise_std=values.density_noise_std * severity_scale,
+            normal_noise_degrees=values.normal_noise_degrees * severity_scale,
+            neighbor_drop_probability=min(
+                1.0, values.neighbor_drop_probability * severity_scale
+            ),
+            appearance_drop_probability=min(
+                1.0, values.appearance_drop_probability * severity_scale
+            ),
+            evidence_noise_std=values.evidence_noise_std * severity_scale,
+        )
+        if "geometry_corruption_probability" in parameters:
+            kwargs["geometry_corruption_probability"] = values.probability
     source: Any = list(files)
     for name in ("files", "paths", "scene_paths"):
         if name in parameters:
@@ -851,6 +1066,7 @@ def run_training(
     collate_fn: Any | None = None,
     normalization_stats: Any | None = None,
     command: Sequence[str] | None = None,
+    allow_legacy_pickle: bool = False,
 ) -> dict[str, Any]:
     """Run training; injectable datasets keep CPU smoke tests lightweight."""
 
@@ -868,7 +1084,11 @@ def run_training(
         )
 
     preloaded_resume = (
-        load_checkpoint_payload(config.training.resume, map_location="cpu")
+        load_checkpoint_payload(
+            config.training.resume,
+            map_location="cpu",
+            allow_legacy_pickle=allow_legacy_pickle,
+        )
         if config.training.resume
         else None
     )
@@ -876,6 +1096,11 @@ def run_training(
         dataset_type, native_collate, dataset_module = _resolve_data_api()
         train_files = _discover_files(config.training.train_dirs)
         val_files = _discover_files(config.training.val_dirs)
+        _validate_disjoint_scene_splits(
+            train_files,
+            val_files,
+            allow_overlap=config.training.overfit,
+        )
         if preloaded_resume is not None:
             normalization_stats = normalization_from_checkpoint(preloaded_resume)
             if normalization_stats is None:
@@ -938,7 +1163,11 @@ def run_training(
 
     resume_payload = None
     if config.training.resume:
-        resume_payload = load_checkpoint_payload(config.training.resume, map_location=device)
+        resume_payload = load_checkpoint_payload(
+            config.training.resume,
+            map_location=device,
+            allow_legacy_pickle=allow_legacy_pickle,
+        )
         model, resume_payload = instantiate_checkpoint_model(
             resume_payload, device=device
         )
@@ -997,9 +1226,14 @@ def run_training(
     last_validation: dict[str, float] = {}
     stopped = False
     native_structured_masking = getattr(train_dataset, "masking_config", None) is not None
+    native_state_corruption = getattr(train_dataset, "geometry_corruption", None) is not None
     for epoch in range(start_epoch, config.training.epochs):
         if hasattr(train_dataset, "set_epoch"):
-            train_dataset.set_epoch(epoch)
+            train_dataset.set_epoch(0 if config.training.overfit else epoch)
+        if config.training.overfit:
+            # Freeze any fallback batch-side augmentation as well as the
+            # native dataset mask for the Section 19.1 diagnostic.
+            augmentation_generator.manual_seed(config.training.seed + 31_337)
         train_loader = make_loader(
             train_dataset, config=config, collate_fn=collate_fn, training=True, epoch=epoch
         )
@@ -1017,6 +1251,7 @@ def run_training(
             start_batch=start_batch if epoch == start_epoch else 0,
             max_steps=config.training.max_steps,
             structured_mask_in_dataset=native_structured_masking,
+            state_corruption_in_dataset=native_state_corruption,
         )
         global_step = result.global_step
         stopped = result.stopped
@@ -1039,6 +1274,7 @@ def run_training(
                 device=device,
                 precision=policy,
                 gate_tau=config.loss.gate_tau,
+                density_scale=_normalization_density_scale(normalization_stats),
             )
             record.update(last_validation)
         _append_jsonl(output_dir / "metrics.jsonl", record)
@@ -1097,13 +1333,22 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         help="validated dotted configuration override",
     )
+    parser.add_argument(
+        "--allow-legacy-pickle",
+        action="store_true",
+        help="Allow Python pickle only for a trusted legacy prior checkpoint",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv)
     config = load_config(arguments.config, arguments.override)
-    run_training(config, command=[sys.executable, "-m", "global_prior.train_prior", *(argv or sys.argv[1:])])
+    run_training(
+        config,
+        command=[sys.executable, "-m", "global_prior.train_prior", *(argv or sys.argv[1:])],
+        allow_legacy_pickle=arguments.allow_legacy_pickle,
+    )
     return 0
 
 

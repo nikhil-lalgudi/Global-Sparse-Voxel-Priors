@@ -33,8 +33,25 @@ optimizer:
   gradient_clip: 1.0
 masking:
   enabled: true
-  families: [random_surface, spatial_block, octree_branch]
+  validation_enabled: true
+  families:
+    - random_surface
+    - spatial_block
+    - octree_branch
+    - planar_region
+    - low_visibility
+    - high_photo_residual
+    - coarse_voxel
   min_fraction: 0.1
   max_fraction: 0.5
 state_corruption:
   enabled: false
+loss:
+  lambda_grid: 1.0
+  lambda_normal: 0.0
+  lambda_delta: 0.01
+  lambda_gate: 0.1
+  lambda_unc: 0.0
+  lambda_inv: 0.0
+metadata:
+  confidence_fusion: learned_only

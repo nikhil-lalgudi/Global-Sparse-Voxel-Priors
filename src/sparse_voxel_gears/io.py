@@ -49,7 +49,10 @@ class SVInOut:
         '''
         Load the saved models.
         '''
-        state_dict = torch.load(path, map_location="cpu", weights_only=False)
+        try:
+            state_dict = torch.load(path, map_location="cpu", weights_only=False)
+        except TypeError:  # PyTorch 1.13 used by the documented GeoSVR environment.
+            state_dict = torch.load(path, map_location="cpu")
 
         if state_dict.get('quantized', False):
             dequantize_state_dict(state_dict)

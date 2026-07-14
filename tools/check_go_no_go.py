@@ -6,8 +6,12 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 
-from global_prior.go_no_go import assess_go_no_go
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from global_prior.go_no_go import assess_go_no_go, assess_pivot_conditions
 from global_prior.utils import atomic_json_dump
 
 
@@ -32,6 +36,11 @@ def main() -> None:
         print(f"{name}: {assessment.status.upper()}")
         for criterion in assessment.criteria:
             print(f"  [{criterion.status:7}] {criterion.name} — {criterion.evidence}")
+    pivot = assess_pivot_conditions(evidence)
+    payload["pivot"] = pivot.to_dict()
+    print(f"pivot: {pivot.decision.upper()}")
+    for criterion in pivot.criteria:
+        print(f"  [{criterion.status:7}] {criterion.name} — {criterion.evidence}")
     if args.output is not None:
         atomic_json_dump(payload, args.output)
     if args.require is not None and assessments[args.require].status != "pass":

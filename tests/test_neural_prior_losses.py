@@ -16,7 +16,7 @@ from global_prior.losses import (
     shared_grid_density_loss,
     surface_importance_weights,
 )
-from global_prior.models import VoxelPriorOutput, predictive_confidence
+from global_prior.models import ConfidenceFusion, VoxelPriorOutput, predictive_confidence
 
 
 def test_shared_corner_aggregation_and_effective_gate() -> None:
@@ -78,6 +78,37 @@ def test_uncertainty_and_confidence_are_finite_at_extreme_values() -> None:
     assert torch.all((confidence >= 0) & (confidence <= 1))
 
 
+def test_confidence_fusion_uses_configured_ambiguity_coefficients() -> None:
+    fusion = ConfidenceFusion(
+        "heuristic_only",
+        learnable_heuristic=False,
+        ambiguity_coefficients=(2.0, 0.0, 0.0, 0.5, 3.0),
+    )
+    evidence = torch.tensor([[1.0, 9.0, 9.0, 2.0, 1.0]])
+    expected = torch.sigmoid(torch.tensor([[0.0]]))
+    fused, _, ambiguity = fusion(
+        torch.ones(1, 1),
+        torch.zeros(1, 1),
+        evidence=evidence,
+    )
+    assert torch.allclose(ambiguity, expected)
+    assert torch.equal(fused, ambiguity)
+
+
+def test_confidence_fusion_ignores_invalid_placeholder_evidence() -> None:
+    fusion = ConfidenceFusion("heuristic_only", learnable_heuristic=False)
+    evidence = torch.tensor([[100.0, 100.0, 100.0, 100.0, -100.0]])
+    valid = torch.zeros_like(evidence, dtype=torch.bool)
+    fused, _, ambiguity = fusion(
+        torch.ones(1, 1),
+        torch.zeros(1, 1),
+        evidence=evidence,
+        evidence_valid=valid,
+    )
+    assert torch.equal(ambiguity, torch.ones_like(ambiguity))
+    assert torch.equal(fused, ambiguity)
+
+
 def test_composed_loss_is_finite_and_differentiable() -> None:
     generator = torch.Generator().manual_seed(33)
     n, k = 5, 12
@@ -117,3 +148,26 @@ def test_composed_loss_is_finite_and_differentiable() -> None:
     assert delta.grad is not None and torch.isfinite(delta.grad).all()
     assert gate_logits.grad is not None and torch.isfinite(gate_logits.grad).all()
     assert log_variance.grad is not None and torch.isfinite(log_variance.grad).all()
+
+
+def test_unmatched_teacher_grid_rows_do_not_supervise_gate_or_uncertainty() -> None:
+    input_grid = torch.zeros(8, 1)
+    target_grid = torch.tensor([[0.0], [100.0], [100.0], [100.0], [100.0], [100.0], [100.0], [100.0]])
+    output = VoxelPriorOutput(
+        voxel_corner_delta=torch.zeros(1, 8),
+        voxel_gate=torch.full((1, 1), 0.01),
+        log_variance=torch.zeros(1, 1),
+        auxiliary_normal=None,
+        latent=torch.zeros(1, 4),
+        fused_gate=torch.full((1, 1), 0.01),
+    )
+    batch = SimpleNamespace(
+        input_grid_logits=input_grid,
+        target_grid_logits=target_grid,
+        target_grid_mask=torch.tensor([[True], [False], [False], [False], [False], [False], [False], [False]]),
+        vox_key=torch.arange(8).reshape(1, 8),
+        masks={},
+    )
+    components = ComposedPriorLoss()(output, batch)
+    assert components["gate_target_mean"] == 0
+    assert components["uncertainty"] == 0

@@ -49,12 +49,33 @@ from src.sparse_voxel_model import SparseVoxelModel
 
 import svraster_cuda
 
+
+def _evidence_sidecar_path(model_path, iteration):
+    return os.path.join(model_path, "checkpoints", f"iter{iteration:06d}_evidence.pt")
+
+
+def _restore_evidence_sidecar(buffer, model, model_path, iteration):
+    path = _evidence_sidecar_path(model_path, iteration)
+    if not os.path.isfile(path):
+        print(f"[GLOBAL PRIOR] no evidence sidecar at {path}; statistics restart empty")
+        return False
+    buffer.load(path, device=model.octpath.device)
+    identity = torch.cat([model.octpath.long(), model.octlevel.long()], dim=1)
+    if buffer.keys.shape != identity.shape or not torch.equal(buffer.keys.to(identity), identity):
+        raise ValueError(
+            f"Evidence sidecar {path} does not match the loaded adaptive voxel layout"
+        )
+    buffer.signature = getattr(model, "signature", None)
+    print(f"[GLOBAL PRIOR] restored evidence sidecar {path}")
+    return True
+
 def training(args):
     # Init and load data pack
     data_pack = DataPack(cfg.data, cfg.model.white_background)
 
     # Instantiate data loader
     tr_cams = data_pack.get_train_cameras()
+    cfg.global_prior.num_cameras = len(tr_cams)
     tr_cam_indices = compute_iter_idx(len(tr_cams), cfg.procedure.n_iter)
 
     if cfg.auto_exposure.enable:
@@ -122,10 +143,15 @@ def training(args):
             cfg.global_prior,
             device=voxel_model._geo_grid_pts.device,
             log_path=os.path.join(cfg.model.model_path, "global_prior", "updates.jsonl"),
+            allow_legacy_pickle=args.allow_legacy_prior_pickle,
         )
         prior_adapter.register_with_model(voxel_model)
         state_exporter = prior_adapter.exporter
         evidence_buffer = prior_adapter.evidence
+        if loaded_iter:
+            _restore_evidence_sidecar(
+                evidence_buffer, voxel_model, cfg.model.model_path, loaded_iter
+            )
         print(
             f"[GLOBAL PRIOR] checkpoint={cfg.global_prior.checkpoint} "
             f"mode={cfg.global_prior.mode}"
@@ -143,10 +169,15 @@ def training(args):
         )
         if hasattr(voxel_model, "register_layout_change_callback"):
             voxel_model.register_layout_change_callback(evidence_buffer)
-        state_exporter = VoxelStateExporter(
-            coarse_level_offset=cfg.global_prior.coarse_level_offset,
-            evidence=evidence_buffer,
-        )
+        if args.export_voxel_states:
+            state_exporter = VoxelStateExporter(
+                coarse_level_offset=cfg.global_prior.coarse_level_offset,
+                evidence=evidence_buffer,
+            )
+        if loaded_iter:
+            _restore_evidence_sidecar(
+                evidence_buffer, voxel_model, cfg.model.model_path, loaded_iter
+            )
 
     # Init lr warmup scheduler
     if first_iter <= cfg.optimizer.n_warmup:
@@ -712,6 +743,8 @@ def training(args):
                 iteration=iteration,
             )
             reg_loss += global_prior_loss
+            if prior_adapter.last_stats is not None:
+                last_prior_stats = prior_adapter.last_stats
 
         # Backward to get gradient of current iteration
         voxel_model.optimizer.zero_grad(set_to_none=True)
@@ -809,16 +842,23 @@ def training(args):
                 elapsed=elapsed,
                 ema_psnr=ema_psnr_for_log,
                 pg_view_every=args.pg_view_every,
-                test_iterations=args.test_iterations)
+                test_iterations=args.test_iterations,
+                prior_adapter=prior_adapter)
 
             if iteration in args.checkpoint_iterations or iteration == cfg.procedure.n_iter:
                 voxel_model.save_iteration(iteration, quantize=args.save_quantized)
+                if evidence_buffer is not None:
+                    evidence_buffer.save(
+                        _evidence_sidecar_path(cfg.model.model_path, iteration)
+                    )
                 if args.save_optimizer:
                     voxel_model.optimizer_save_iteration(iteration)
                 print(f"[SAVE] path={voxel_model.latest_save_path}")
 
 
-def training_report(data_pack, voxel_model, iteration, loss, psnr, elapsed, ema_psnr, pg_view_every, test_iterations):
+def training_report(
+        data_pack, voxel_model, iteration, loss, psnr, elapsed, ema_psnr,
+        pg_view_every, test_iterations, prior_adapter=None):
 
     voxel_model.freeze_vox_geo()
 
@@ -954,7 +994,14 @@ def training_report(data_pack, voxel_model, iteration, loss, psnr, elapsed, ema_
         with open(outpath, 'w') as f:
             q = torch.linspace(0,1,5, device="cuda")
             max_w_q = max_w.quantile(q).tolist()
-            peak_mem = torch.cuda.memory_stats()["allocated_bytes.all.peak"] / 1024 ** 3
+            peak_memory_bytes = int(
+                torch.cuda.memory_stats()["allocated_bytes.all.peak"]
+            )
+            if prior_adapter is not None:
+                peak_memory_bytes = max(
+                    peak_memory_bytes, prior_adapter.run_peak_memory_bytes
+                )
+            peak_mem = peak_memory_bytes / 1024 ** 3
             stat = {
                 'psnr': avg_psnr,
                 'ema_psnr': ema_psnr,
@@ -983,7 +1030,16 @@ if __name__ == "__main__":
     parser.add_argument('--debug', action='store_true', default=False)
     parser.add_argument("--test_iterations", nargs="*", type=int, default=[-1])
     parser.add_argument("--pg_view_every", type=int, default=200)
-    parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
+    parser.add_argument(
+        "--checkpoint_iterations",
+        nargs="*",
+        type=int,
+        default=None,
+        help=(
+            "Model/evidence checkpoint iterations. Defaults to "
+            "global_prior.export_iterations; pass the flag with no values to disable."
+        ),
+    )
     parser.add_argument("--load_iteration", type=int, default=None)
     parser.add_argument("--load_optimizer", action='store_true')
     parser.add_argument("--save_optimizer", action='store_true')
@@ -998,10 +1054,18 @@ if __name__ == "__main__":
         default=None,
         help="Override the default <model_path>/voxel_states export directory",
     )
+    parser.add_argument(
+        "--allow_legacy_prior_pickle",
+        action="store_true",
+        help="Allow Python pickle only for a trusted legacy prior checkpoint",
+    )
     args, cmd_lst = parser.parse_known_args()
 
     # Update config from files and command line
     update_config(args.cfg_files, cmd_lst)
+    checkpoint_iterations_from_config = args.checkpoint_iterations is None
+    if checkpoint_iterations_from_config:
+        args.checkpoint_iterations = list(cfg.global_prior.export_iterations)
 
     # Global init
     seed_everything(cfg.procedure.seed)
@@ -1016,13 +1080,25 @@ if __name__ == "__main__":
         cfg.model.model_path = os.path.join(f"./output", folder_name)
 
     os.makedirs(cfg.model.model_path, exist_ok=True)
-    with open(os.path.join(cfg.model.model_path, "config.yaml"), "w") as f:
-            f.write(cfg.dump())
     print(f"Output folder: {cfg.model.model_path}")
 
     # Apply scheduler scaling
     if cfg.procedure.sche_mult != 1:
         sche_mult = cfg.procedure.sche_mult
+
+        cfg.global_prior.start_iter = round(
+            cfg.global_prior.start_iter * sche_mult
+        )
+        cfg.global_prior.end_iter = round(cfg.global_prior.end_iter * sche_mult)
+        cfg.global_prior.interval = max(
+            1, round(cfg.global_prior.interval * sche_mult)
+        )
+        cfg.global_prior.export_iterations = [
+            round(value * sche_mult) if value > 0 else value
+            for value in cfg.global_prior.export_iterations
+        ]
+        if checkpoint_iterations_from_config:
+            args.checkpoint_iterations = list(cfg.global_prior.export_iterations)
 
         # for key in ['geo_lr', 'sh0_lr', 'shs_lr']:
         #     cfg.optimizer[key] /= sche_mult
@@ -1049,6 +1125,10 @@ if __name__ == "__main__":
         cfg.procedure.reset_sh_ckpt = [
             round(v * sche_mult) if v > 0 else v
             for v in cfg.procedure.reset_sh_ckpt]
+
+    # Persist the resolved schedule actually used by this run.
+    with open(os.path.join(cfg.model.model_path, "config.yaml"), "w") as f:
+        f.write(cfg.dump())
 
     # Update negative iterations
     for i in range(len(args.test_iterations)):

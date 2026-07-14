@@ -35,6 +35,7 @@ optimizer:
   gradient_clip: 1.0
 masking:
   enabled: true
+  validation_enabled: true
   families:
     - random_surface
     - spatial_block
@@ -55,3 +56,5 @@ loss:
   lambda_gate: 0.1
   lambda_unc: 0.0
   lambda_inv: 0.0
+metadata:
+  confidence_fusion: learned_only

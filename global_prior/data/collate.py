@@ -52,10 +52,28 @@ def make_voxel_prior_sample(
     """Build deterministic Section 6 inputs for one exported scene."""
 
     bundle = build_voxel_features(scene, append_validity_masks=append_validity_masks)
+    sample_scene = scene
     if structured_mask is not None:
         bundle = apply_structured_mask(
             bundle, structured_mask, append_indicators=append_mask_indicators
         )
+        # Relation attributes contain normal cosine and density difference.
+        # Zero them on edges incident to a voxel whose corresponding modality
+        # is hidden; otherwise the local MPNN can reconstruct masked values
+        # directly from the supposedly masked edge feature.
+        if scene.edge_attr.shape[1] >= 7 and scene.num_edges:
+            edge_attr = scene.edge_attr.clone()
+            source, destination = scene.edge_index.long()
+            density_incident = structured_mask.corner_mask.any(dim=-1)
+            normal_incident = structured_mask.normal_mask
+            density_edges = density_incident[source] | density_incident[destination]
+            normal_edges = normal_incident[source] | normal_incident[destination]
+            normal_column, density_column = (
+                (6, 7) if edge_attr.shape[1] >= 8 else (5, 6)
+            )
+            edge_attr[normal_edges, normal_column] = 0
+            edge_attr[density_edges, density_column] = 0
+            sample_scene = scene.replace(edge_attr=edge_attr)
     elif append_mask_indicators:
         # Keep training, validation, and runtime inference schemas identical.
         # Mask sampling is augmentation state, not a change in model input dim.
@@ -74,7 +92,7 @@ def make_voxel_prior_sample(
         )
         bundle = apply_structured_mask(bundle, empty_mask, append_indicators=True)
     return VoxelPriorSample(
-        scene=scene,
+        scene=sample_scene,
         voxel_features=bundle.features,
         feature_names=bundle.names,
         masks=bundle.masks,

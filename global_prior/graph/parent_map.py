@@ -103,7 +103,7 @@ def decode_octpaths(octpath: Tensor, octlevel: Tensor) -> Tensor:
     paths, levels = _vectors(octpath, octlevel)
     coordinates = [
         decode_octpath(path, level)
-        for path, level in zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist(), strict=True)
+        for path, level in zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist())
     ]
     if not coordinates:
         return torch.empty((0, 3), dtype=torch.long, device=paths.device)
@@ -116,7 +116,7 @@ def build_parent_index(octpath: Tensor, octlevel: Tensor) -> Tensor:
     paths, levels = _vectors(octpath, octlevel)
     keys = [
         (int(level), int(path))
-        for path, level in zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist(), strict=True)
+        for path, level in zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist())
     ]
     if len(set(keys)) != len(keys):
         raise ValueError("(octlevel, octpath) pairs must uniquely identify voxels")
@@ -136,7 +136,7 @@ def build_nearest_active_ancestor_index(octpath: Tensor, octlevel: Tensor) -> Te
     paths, levels = _vectors(octpath, octlevel)
     keys = [
         (int(level), int(path))
-        for path, level in zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist(), strict=True)
+        for path, level in zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist())
     ]
     if len(set(keys)) != len(keys):
         raise ValueError("(octlevel, octpath) pairs must uniquely identify voxels")
@@ -180,7 +180,7 @@ class CoarseMap:
 
 def _coarse_keys(paths: list[int], levels: list[int], coarse_level: int) -> list[tuple[int, int]]:
     keys: list[tuple[int, int]] = []
-    for path, level in zip(paths, levels, strict=True):
+    for path, level in zip(paths, levels):
         ancestor_level = min(level, coarse_level)
         keys.append((ancestor_level, truncate_octpath(path, level, ancestor_level)))
     return keys
@@ -227,7 +227,7 @@ def build_coarse_map(
     lookup = {key: index for index, key in enumerate(unique_keys)}
     index = torch.tensor([lookup[key] for key in keys], dtype=torch.long, device=paths.device)
     if unique_keys:
-        coarse_levels, coarse_paths = zip(*unique_keys, strict=True)
+        coarse_levels, coarse_paths = zip(*unique_keys)
         result_paths = torch.tensor(coarse_paths, dtype=torch.long, device=paths.device)
         result_levels = torch.tensor(coarse_levels, dtype=torch.long, device=paths.device)
         counts = torch.bincount(index, minlength=len(unique_keys))
@@ -260,7 +260,7 @@ def build_virtual_hierarchy(
     paths, levels = _vectors(octpath, octlevel)
     fine_keys = [
         (int(level), int(path))
-        for path, level in zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist(), strict=True)
+        for path, level in zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist())
     ]
     if len(set(fine_keys)) != len(fine_keys):
         raise ValueError("(octlevel, octpath) pairs must uniquely identify voxels")

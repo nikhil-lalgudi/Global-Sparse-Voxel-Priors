@@ -172,6 +172,12 @@ class ComposedPriorLoss(nn.Module):
         input_corner, input_valid = gather_grid_corners(input_grid, vox_key)
         target_corner, target_valid = gather_grid_corners(target_grid, vox_key)
         corner_valid = input_valid & target_valid
+        if target_grid_mask is not None:
+            target_corner_mask, mask_links_valid = gather_grid_corners(
+                as_column(target_grid_mask, "target_grid_mask").to(delta),
+                vox_key,
+            )
+            corner_valid = corner_valid & mask_links_valid & target_corner_mask.bool()
         gate_target = correction_necessity_target(
             input_corner,
             target_corner,

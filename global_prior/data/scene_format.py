@@ -35,7 +35,7 @@ def _require_tensor(name: str, value: Any) -> Tensor:
 def _require_shape(name: str, value: Tensor, expected: tuple[int | None, ...]) -> None:
     if value.ndim != len(expected):
         raise ValueError(f"{name} must have {len(expected)} dimensions, got {_shape(value)}")
-    for actual, wanted in zip(value.shape, expected, strict=True):
+    for actual, wanted in zip(value.shape, expected):
         if wanted is not None and actual != wanted:
             raise ValueError(f"{name} must have shape {expected}, got {_shape(value)}")
 

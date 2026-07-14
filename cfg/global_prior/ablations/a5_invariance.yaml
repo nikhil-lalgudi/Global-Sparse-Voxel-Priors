@@ -1,0 +1,11 @@
+# Compose after ../train_mvp.yaml.
+name: a5_invariance
+training:
+  output_dir: checkpoints/global_prior/ablations/a5_invariance
+state_corruption:
+  enabled: true
+loss:
+  lambda_unc: 0.0
+  lambda_inv: 0.1
+metadata:
+  confidence_fusion: learned_only

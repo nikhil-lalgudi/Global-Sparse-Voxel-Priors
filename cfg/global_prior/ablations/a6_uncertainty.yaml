@@ -1,0 +1,11 @@
+# Compose after ../train_mvp.yaml. This is the complete learned-prior stack.
+name: a6_uncertainty
+training:
+  output_dir: checkpoints/global_prior/ablations/a6_uncertainty
+state_corruption:
+  enabled: true
+loss:
+  lambda_unc: 0.05
+  lambda_inv: 0.1
+metadata:
+  confidence_fusion: full

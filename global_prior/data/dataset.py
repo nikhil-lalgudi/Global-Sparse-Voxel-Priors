@@ -80,6 +80,7 @@ class VoxelSceneDataset(Dataset[VoxelPriorSample]):
         require_targets: bool = False,
         append_validity_masks: bool = True,
         append_mask_indicators: bool = True,
+        fixed_augmentations: bool = False,
     ) -> None:
         if not sources:
             raise ValueError("VoxelSceneDataset requires at least one source")
@@ -107,6 +108,7 @@ class VoxelSceneDataset(Dataset[VoxelPriorSample]):
         self.require_targets = bool(require_targets)
         self.append_validity_masks = bool(append_validity_masks)
         self.append_mask_indicators = bool(append_mask_indicators)
+        self.fixed_augmentations = bool(fixed_augmentations)
         self.epoch = 0
         self._cache: OrderedDict[int, VoxelScene] = OrderedDict()
 
@@ -130,8 +132,10 @@ class VoxelSceneDataset(Dataset[VoxelPriorSample]):
         source = self._sources[index]
         scene = source if isinstance(source, VoxelScene) else VoxelScene.load(source)
         scene.validate()
-        if self.require_targets and scene.target_geo_grid_logits is None and scene.target_normals is None:
-            raise ValueError(f"scene {scene.scene_id!r} has no clean teacher target")
+        if self.require_targets and scene.target_geo_grid_logits is None:
+            raise ValueError(
+                f"scene {scene.scene_id!r} has no shared-grid target required by the prior loss"
+            )
         return scene
 
     def load_raw(self, index: int) -> VoxelScene:
@@ -154,7 +158,10 @@ class VoxelSceneDataset(Dataset[VoxelPriorSample]):
 
     def __getitem__(self, index: int) -> VoxelPriorSample:
         scene = self.load_raw(index)
-        sample_seed = _deterministic_seed(self.seed, self.epoch, index, scene.scene_id)
+        augmentation_epoch = 0 if self.fixed_augmentations else self.epoch
+        sample_seed = _deterministic_seed(
+            self.seed, augmentation_epoch, index, scene.scene_id
+        )
         if self.geometry_corruption is not None and _bernoulli_from_seed(
             sample_seed, self.geometry_corruption_probability, "geometry"
         ):

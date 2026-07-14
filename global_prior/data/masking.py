@@ -247,7 +247,7 @@ def _select_branch(
     paths = [int(value) for value in scene.paths.detach().cpu().tolist()]
     levels = [int(value) for value in scene.levels.detach().cpu().tolist()]
     branches: dict[tuple[int, int], list[int]] = {}
-    for index, (path, level) in enumerate(zip(paths, levels, strict=True)):
+    for index, (path, level) in enumerate(zip(paths, levels)):
         for ancestor_level in range(1, level + 1):
             ancestor = truncate_octpath(path, level, ancestor_level)
             branches.setdefault((ancestor_level, ancestor), []).append(index)
@@ -301,12 +301,21 @@ def _select_planar(
     return result, {"anchor_index": anchor, "plane_tolerance": tolerance}
 
 
-def _evidence_column(scene: VoxelScene, alternatives: Sequence[str]) -> Tensor | None:
+def _evidence_column(
+    scene: VoxelScene, alternatives: Sequence[str]
+) -> tuple[Tensor | None, Tensor | None]:
     for name in alternatives:
         column = scene.evidence_column(name)
         if column is not None:
-            return column.detach().cpu()
-    return None
+            valid = None
+            for mask_name in (f"has_evidence_{name}", f"evidence_valid_{name}"):
+                valid = scene.mask_column(mask_name)
+                if valid is not None:
+                    break
+            if valid is None:
+                valid = torch.isfinite(column)
+            return column.detach().cpu(), valid.detach().cpu().bool()
+    return None, None
 
 
 def _rank_select(candidates: Tensor, values: Tensor, count: int, largest: bool) -> Tensor:
@@ -350,28 +359,39 @@ def sample_structured_mask(
         )
         parameters.update(extra)
     elif selected_family is MaskFamily.LOW_VISIBILITY:
-        values = _evidence_column(
+        values, evidence_valid = _evidence_column(
             scene, ("visibility_count", "num_cameras", "camera_count")
         )
-        if values is None:
+        observed_candidates = (
+            None if evidence_valid is None else candidates & evidence_valid
+        )
+        if values is None or observed_candidates is None or not observed_candidates.any():
             if config.strict_evidence:
                 raise ValueError("low-visibility masking requires visibility evidence")
             voxel_mask = _select_random(candidates, count, rng)
             parameters["fallback"] = "random_surface"
         else:
-            voxel_mask = _rank_select(candidates, values, count, largest=False)
+            voxel_mask = _rank_select(observed_candidates, values, count, largest=False)
     elif selected_family is MaskFamily.HIGH_PHOTOMETRIC_RESIDUAL:
-        values = _evidence_column(
+        values, evidence_valid = _evidence_column(
             scene,
-            ("photometric_residual", "photometric_residual_mean", "color_residual"),
+            (
+                "photo_residual_mean",
+                "photometric_residual",
+                "photometric_residual_mean",
+                "color_residual",
+            ),
         )
-        if values is None:
+        observed_candidates = (
+            None if evidence_valid is None else candidates & evidence_valid
+        )
+        if values is None or observed_candidates is None or not observed_candidates.any():
             if config.strict_evidence:
                 raise ValueError("photometric-residual masking requires residual evidence")
             voxel_mask = _select_random(candidates, count, rng)
             parameters["fallback"] = "random_surface"
         else:
-            voxel_mask = _rank_select(candidates, values, count, largest=True)
+            voxel_mask = _rank_select(observed_candidates, values, count, largest=True)
     elif selected_family is MaskFamily.COARSE_VOXEL:
         voxel_mask = _rank_select(
             candidates,
@@ -442,7 +462,17 @@ def apply_structured_mask(
     hide(mask.normal_mask, ("geom.normal_",))
     hide(mask.appearance_mask, ("app.",))
     hide(mask.depth_mask, ("evidence.depth", "evidence.monocular_depth"))
-    hide(mask.photometric_mask, ("evidence.photometric", "evidence.color_residual"))
+    hide(
+        mask.photometric_mask,
+        (
+            "evidence.photo_residual",
+            "evidence.photometric",
+            "evidence.color_residual",
+            "evidence.multiview",
+            "evidence.reprojection",
+            "evidence.ncc",
+        ),
+    )
     hide(mask.neighbor_mask, ("struct.parent_density", "struct.sibling_", "struct.local_", "struct.same_level_"))
     names = bundle.names
     if append_indicators:

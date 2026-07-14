@@ -12,7 +12,7 @@ import torch
 
 from global_prior.data.scene_format import VoxelScene
 from tools.collect_results import csv_text, load_records, markdown_text, table_columns
-from tools.corrupt_dataset import corrupt_dataset
+from tools.corrupt_dataset import corrupt_dataset, load_corruption_config
 from tools.visualize_corrections import correction_per_voxel, robust_value_range
 from tools.visualize_gates import (
     gate_per_voxel,
@@ -108,6 +108,21 @@ def test_corrupt_dataset_is_recursive_replayable_and_preserves_other_files(tmp_p
         corrupt_dataset(source, output, config, seed=1729)
     with pytest.raises(ValueError, match="non-overlapping"):
         corrupt_dataset(source, source / "bad-output", config, seed=1729)
+
+
+def test_committed_corruption_suite_covers_all_severities() -> None:
+    root = Path(__file__).resolve().parents[1] / "cfg" / "corruption"
+    observed: dict[str, set[int]] = {"illumination": set(), "textureless": set(), "combined": set()}
+    for path in sorted(root.glob("*.yaml")):
+        raw, config = load_corruption_config(path)
+        family = str(raw["name"]).split("_l", 1)[0]
+        if family in observed:
+            observed[family].add(config.severity)
+    assert observed == {
+        "illumination": {1, 2, 3},
+        "textureless": {1, 2, 3},
+        "combined": {1, 2, 3},
+    }
 
 
 def _scene() -> VoxelScene:

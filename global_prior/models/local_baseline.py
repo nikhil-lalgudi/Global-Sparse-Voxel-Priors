@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from torch import Tensor, nn
@@ -38,12 +39,15 @@ class _BaselineOutputMixin:
         delta, learned_gate, log_variance, normal = self.heads(
             latent, extract_base_normal(batch, latent)
         )
-        local_ambiguity, evidence = extract_fusion_inputs(batch, learned_gate)
+        local_ambiguity, evidence, evidence_valid = extract_fusion_inputs(
+            batch, learned_gate
+        )
         fused_gate, confidence, ambiguity = self.confidence_fusion(
             learned_gate,
             log_variance,
             local_ambiguity=local_ambiguity,
             evidence=evidence,
+            evidence_valid=evidence_valid,
         )
         return VoxelPriorOutput(
             voxel_corner_delta=delta,
@@ -71,6 +75,7 @@ class PerTokenMLPBaseline(nn.Module, _BaselineOutputMixin):
         predict_normals: bool = False,
         dropout: float = 0.0,
         confidence_fusion: str = "full",
+        ambiguity_coefficients: Sequence[float] | None = None,
     ) -> None:
         super().__init__()
         self.token_encoder = TokenEncoder(
@@ -86,7 +91,10 @@ class PerTokenMLPBaseline(nn.Module, _BaselineOutputMixin):
             predict_normals=predict_normals,
             dropout=dropout,
         )
-        self.confidence_fusion = ConfidenceFusion(confidence_fusion)
+        self.confidence_fusion = ConfidenceFusion(
+            confidence_fusion,
+            ambiguity_coefficients=ambiguity_coefficients,
+        )
 
     def forward(self, batch: Any) -> VoxelPriorOutput:
         hidden = self.token_encoder(batch)
@@ -112,6 +120,7 @@ class LocalBaseline(nn.Module, _BaselineOutputMixin):
         predict_normals: bool = False,
         dropout: float = 0.0,
         confidence_fusion: str = "full",
+        ambiguity_coefficients: Sequence[float] | None = None,
     ) -> None:
         super().__init__()
         self.token_encoder = TokenEncoder(
@@ -136,7 +145,10 @@ class LocalBaseline(nn.Module, _BaselineOutputMixin):
             predict_normals=predict_normals,
             dropout=dropout,
         )
-        self.confidence_fusion = ConfidenceFusion(confidence_fusion)
+        self.confidence_fusion = ConfidenceFusion(
+            confidence_fusion,
+            ambiguity_coefficients=ambiguity_coefficients,
+        )
 
     def forward(self, batch: Any) -> VoxelPriorOutput:
         hidden = self.local(self.token_encoder(batch), batch)

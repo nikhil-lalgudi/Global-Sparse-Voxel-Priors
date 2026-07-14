@@ -134,7 +134,7 @@ def _structural_features(
     groups: dict[tuple[int, int], list[int]] = {}
     paths = scene.paths.detach().cpu().tolist()
     levels = scene.levels.detach().cpu().tolist()
-    for index, (path, level) in enumerate(zip(paths, levels, strict=True)):
+    for index, (path, level) in enumerate(zip(paths, levels)):
         parent = parent_octpath(int(path), int(level))
         if parent is None:
             continue
@@ -162,15 +162,21 @@ def _structural_features(
         cosine = F.cosine_similarity(normals[src], normals[dst], dim=-1, eps=1e-8)
         normal_agreement_sum.index_add_(0, src, cosine)
         normal_agreement_count.index_add_(0, src, ones)
-        # Local planarity from covariance eigenvalues.  Graphs are sparse and
-        # this is performed once while caching a sample, so a per-token loop is
-        # preferable to a dense N-by-N allocation.
-        for index in torch.unique(src).detach().cpu().tolist():
-            points = scene.vox_center[dst[src == index]] - scene.vox_center[index]
-            if points.shape[0] >= 3:
-                covariance = points.T @ points / float(points.shape[0])
-                eigenvalues = torch.linalg.eigvalsh(covariance).clamp_min(0)
-                planarity[index] = 1 - eigenvalues[0] / eigenvalues.sum().clamp_min(1e-8)
+        # Batched covariance accumulation avoids the O(N*E) source-filter loop
+        # that becomes prohibitive for 50k+ fine-token scenes.
+        relative = scene.vox_center[dst] - scene.vox_center[src]
+        outer = relative.unsqueeze(-1) * relative.unsqueeze(-2)
+        covariance = torch.zeros(n, 3, 3, dtype=relative.dtype, device=device)
+        covariance.index_add_(0, src, outer)
+        enough_neighbors = neighbor_count >= 3
+        if bool(enough_neighbors.any()):
+            covariance[enough_neighbors] /= neighbor_count[enough_neighbors, None, None]
+            eigenvalues = torch.linalg.eigvalsh(
+                covariance[enough_neighbors]
+            ).clamp_min(0)
+            planarity[enough_neighbors] = 1 - eigenvalues[:, 0] / eigenvalues.sum(
+                dim=-1
+            ).clamp_min(1e-8)
     normal_agreement = normal_agreement_sum / normal_agreement_count.clamp_min(1)
 
     values = torch.stack(
@@ -288,10 +294,23 @@ def build_voxel_features(
     # Remainders avoid precision loss from casting a long Morton key directly.
     path_float = torch.remainder(scene.paths, 104729).to(dtype) / 104729.0
     angle = path_float * (2 * torch.pi)
+    log_normalized_size = torch.log(normalized_size.clamp_min(1e-12)).to(dtype)
+    if scene.metadata.get("normalization_version") is not None:
+        log_size_mean = torch.as_tensor(
+            scene.metadata.get("log_size_mean", 0.0),
+            dtype=dtype,
+            device=device,
+        )
+        log_size_std = torch.as_tensor(
+            scene.metadata.get("log_size_std", 1.0),
+            dtype=dtype,
+            device=device,
+        ).clamp_min(1e-8)
+        log_normalized_size = (log_normalized_size - log_size_mean) / log_size_std
     positional = torch.cat(
         (
             normalized_position.to(dtype),
-            torch.log(normalized_size.clamp_min(1e-12)).to(dtype),
+            log_normalized_size,
             normalized_level[:, None],
             torch.sin(angle)[:, None],
             torch.cos(angle)[:, None],

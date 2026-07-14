@@ -1,0 +1,4 @@
+# Merge after the reconstruction and integration YAMLs in train.py.
+# A value of 1.0 disables GeoSVR's stochastic voxel dropout.
+regularizer:
+  voxel_dropout_min: 1.0

@@ -1,0 +1,14 @@
+# Compose after ../train_mvp.yaml.
+name: a2_global_no_gate
+training:
+  output_dir: checkpoints/global_prior/ablations/a2_global_no_gate
+masking:
+  families: [random_surface]
+state_corruption:
+  enabled: false
+loss:
+  lambda_gate: 0.0
+  lambda_unc: 0.0
+  lambda_inv: 0.0
+metadata:
+  confidence_fusion: no_gating

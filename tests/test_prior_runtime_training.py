@@ -143,6 +143,14 @@ def test_cpu_one_scene_training_checkpoint_and_evaluation_smoke(tmp_path) -> Non
     assert (output / "heldout.json").is_file()
     assert (output / "evaluation_manifest.json").is_file()
 
+    baseline_metrics = run_evaluation(
+        config,
+        baseline="no_prior",
+        output_path=output / "baseline_no_prior.json",
+        command=["synthetic-baseline-eval"],
+    )
+    assert baseline_metrics["val/grid_mae"] == pytest.approx(0.08, abs=1e-6)
+
 
 def test_training_reports_empty_data_clearly(tmp_path) -> None:
     empty = tmp_path / "empty"

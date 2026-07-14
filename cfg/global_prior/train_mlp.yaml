@@ -1,0 +1,56 @@
+name: per_token_mlp_baseline
+model:
+  input_dim: 0
+  hidden_dim: 128
+  local_blocks: 4
+  refinement_blocks: 0
+  global_blocks: 0
+  attention_heads: 8
+  mlp_expansion: 4
+  dropout: 0.1
+  max_global_tokens: 512
+  coarse_level_offset: 3
+  max_delta: 0.5
+  auxiliary_normal: false
+  global_reasoning: false
+training:
+  train_dirs: [data/voxel_pairs/train]
+  val_dirs: [data/voxel_pairs/val]
+  output_dir: checkpoints/global_prior/mlp
+  epochs: 100
+  batch_size: 1
+  gradient_accumulation: 1
+  precision: bf16
+  seed: 0
+  deterministic: true
+optimizer:
+  name: AdamW
+  learning_rate: 0.0002
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  warmup_steps: 500
+  scheduler: cosine
+  gradient_clip: 1.0
+masking:
+  enabled: true
+  validation_enabled: true
+  families:
+    - random_surface
+    - spatial_block
+    - octree_branch
+    - planar_region
+    - low_visibility
+    - high_photo_residual
+    - coarse_voxel
+state_corruption:
+  enabled: false
+loss:
+  lambda_grid: 1.0
+  lambda_normal: 0.0
+  lambda_delta: 0.01
+  lambda_gate: 0.1
+  lambda_unc: 0.0
+  lambda_inv: 0.0
+metadata:
+  model_kind: mlp
+  confidence_fusion: learned_only

@@ -53,6 +53,29 @@ class GateAssessment:
         return result
 
 
+@dataclass(frozen=True)
+class PivotAssessment:
+    """Section 26.5 conditions where ``pass`` means a pivot trigger fired."""
+
+    criteria: tuple[Criterion, ...]
+
+    @property
+    def decision(self) -> str:
+        statuses = [criterion.status for criterion in self.criteria]
+        if "pass" in statuses:
+            return "pivot"
+        if statuses and all(status == "fail" for status in statuses):
+            return "continue"
+        return "unknown"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": "Section 26.5 pivot conditions",
+            "criteria": [asdict(criterion) for criterion in self.criteria],
+            "decision": self.decision,
+        }
+
+
 def _boolean(evidence: Mapping[str, Any], key: str, label: str) -> Criterion:
     value = evidence.get(key)
     if value is None:
@@ -80,6 +103,24 @@ def _at_most(evidence: Mapping[str, Any], key: str, threshold: float, label: str
     except (TypeError, ValueError):
         return Criterion(label, "fail", f"{key} is not numeric: {value!r}")
     return Criterion(label, "pass" if number <= threshold else "fail", f"{key}={number:g}")
+
+
+def _above(evidence: Mapping[str, Any], key: str, threshold: float, label: str) -> Criterion:
+    value = evidence.get(key)
+    if value is None:
+        return Criterion(label, "unknown", f"missing evidence key: {key}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return Criterion(label, "fail", f"{key} is not numeric: {value!r}")
+    return Criterion(label, "pass" if number > threshold else "fail", f"{key}={number:g}")
+
+
+def _trigger_if_false(evidence: Mapping[str, Any], key: str, label: str) -> Criterion:
+    value = evidence.get(key)
+    if value is None:
+        return Criterion(label, "unknown", f"missing evidence key: {key}")
+    return Criterion(label, "pass" if not bool(value) else "fail", f"{key}={value!r}")
 
 
 def assess_go_no_go(evidence: Mapping[str, Any]) -> dict[str, GateAssessment]:
@@ -132,3 +173,38 @@ def assess_go_no_go(evidence: Mapping[str, Any]) -> dict[str, GateAssessment]:
         policy="most",
     )
     return {"july16": july16, "july18": july18, "july20": july20, "full_paper": full}
+
+
+def assess_pivot_conditions(evidence: Mapping[str, Any]) -> PivotAssessment:
+    """Evaluate the five explicit Section 26.5 simplification triggers."""
+
+    return PivotAssessment(
+        (
+            _above(
+                evidence,
+                "exporter_integration_days",
+                3.0,
+                "Exporter or renderer integration exceeds three days",
+            ),
+            _trigger_if_false(
+                evidence,
+                "global_beats_local_heldout_masks",
+                "Global model does not beat the local baseline",
+            ),
+            _boolean(
+                evidence,
+                "corrections_consistently_oversmooth",
+                "Corrections consistently oversmooth geometry",
+            ),
+            _trigger_if_false(
+                evidence,
+                "heldout_scene_generalization",
+                "Cross-scene generalization fails",
+            ),
+            _boolean(
+                evidence,
+                "prior_inference_too_expensive",
+                "Prior inference is too expensive",
+            ),
+        )
+    )

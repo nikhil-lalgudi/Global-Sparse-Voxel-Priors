@@ -179,7 +179,7 @@ def apply_global_correction(
         delta_abs_max=float(flat_delta.max().cpu()) if flat_delta.numel() else 0.0,
         changed_grid_fraction=float(changed.float().mean().cpu()) if changed.numel() else 0.0,
         predicted_uncertainty=(
-            float(torch.exp(predicted_uncertainty).mean().cpu())
+            float(torch.exp(predicted_uncertainty.clamp(-12, 12)).mean().cpu())
             if predicted_uncertainty is not None
             else None
         ),

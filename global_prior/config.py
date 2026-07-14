@@ -82,6 +82,7 @@ class TrainingConfig:
 @dataclass
 class MaskingConfig:
     enabled: bool = True
+    validation_enabled: bool = True
     families: list[str] = field(
         default_factory=lambda: [
             "random_surface",
@@ -104,11 +105,16 @@ class MaskingConfig:
 class StateCorruptionConfig:
     enabled: bool = True
     probability: float = 0.5
+    # Numeric values below describe severity level 1.  Dataset construction
+    # scales them monotonically for levels 2 and 3.
+    severity: int = 1
     density_noise_std: float = 0.15
     normal_noise_degrees: float = 10.0
     neighbor_drop_probability: float = 0.1
     appearance_drop_probability: float = 0.1
     evidence_noise_std: float = 0.05
+    coarsen_branches: bool = True
+    incomplete_subdivision: bool = True
 
 
 @dataclass
@@ -127,6 +133,7 @@ class GlobalPriorConfig:
     use_photo_stats: bool = True
     use_depth_stats: bool = True
     use_multiview_stats: bool = True
+    num_cameras: int = 0
     export_iterations: list[int] = field(
         default_factory=lambda: [5000, 8000, 12000, 16000, 20000]
     )
@@ -146,6 +153,16 @@ class GlobalPriorConfig:
             raise ValueError("global_prior.momentum_keep must lie in [0, 1]")
         if not 0.0 < self.step_size <= 1.0:
             raise ValueError("global_prior.step_size must lie in (0, 1]")
+        if self.max_global_tokens <= 0:
+            raise ValueError("global_prior.max_global_tokens must be positive")
+        if self.num_cameras < 0:
+            raise ValueError("global_prior.num_cameras cannot be negative")
+        if len(self.ambiguity_coefficients) != 5 or any(
+            value < 0 for value in self.ambiguity_coefficients
+        ):
+            raise ValueError(
+                "global_prior.ambiguity_coefficients must contain five non-negative values"
+            )
 
 
 @dataclass
@@ -181,6 +198,12 @@ class ExperimentConfig:
             raise ValueError("model.hidden_dim must be divisible by attention_heads")
         if self.masking.min_fraction > self.masking.max_fraction:
             raise ValueError("masking.min_fraction must not exceed max_fraction")
+        if not 0.0 <= self.masking.probability <= 1.0:
+            raise ValueError("masking.probability must lie in [0, 1]")
+        if not 0.0 <= self.state_corruption.probability <= 1.0:
+            raise ValueError("state_corruption.probability must lie in [0, 1]")
+        if self.state_corruption.severity not in {1, 2, 3}:
+            raise ValueError("state_corruption.severity must be 1, 2, or 3")
         if self.training.gradient_accumulation <= 0:
             raise ValueError("training.gradient_accumulation must be positive")
 

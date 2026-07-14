@@ -1,0 +1,7 @@
+# Reconstruction-side Section 22 baseline. Merge after cfg/dtu/geosvr.yaml.
+# This strengthens GeoSVR's existing local density TV without adding a prior.
+regularizer:
+  lambda_tv_density: 0.01
+  tv_from: 1000
+  tv_until: 20000
+  tv_sparse: false

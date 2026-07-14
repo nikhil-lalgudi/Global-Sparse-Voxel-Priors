@@ -39,13 +39,100 @@ def _evidence_column(scene: VoxelScene, names: tuple[str, ...]) -> torch.Tensor 
     return None
 
 
+def _evidence_validity(scene: VoxelScene, names: tuple[str, ...]) -> torch.Tensor | None:
+    for name in names:
+        if scene.evidence_column(name) is None:
+            continue
+        for mask_name in (f"has_evidence_{name}", f"evidence_valid_{name}"):
+            value = scene.mask_column(mask_name)
+            if value is not None:
+                return value.reshape(-1, 1)
+        value = scene.evidence_column(name)
+        return torch.isfinite(value).reshape(-1, 1) if value is not None else None
+    return None
+
+
+def validate_runtime_config(config: Any) -> None:
+    mode = str(_cfg(config, "mode", "correction"))
+    if mode not in {"correction", "regularization"}:
+        raise ValueError(f"unsupported enabled global-prior mode {mode!r}")
+    start = int(_cfg(config, "start_iter", 5000))
+    end = int(_cfg(config, "end_iter", 16000))
+    if start > end:
+        raise ValueError("global_prior.start_iter must not exceed end_iter")
+    if int(_cfg(config, "interval", 1000)) <= 0:
+        raise ValueError("global_prior.interval must be positive")
+    if not 0.0 < float(_cfg(config, "step_size", 0.1)) <= 1.0:
+        raise ValueError("global_prior.step_size must lie in (0, 1]")
+    if float(_cfg(config, "max_grid_delta", 0.5)) <= 0:
+        raise ValueError("global_prior.max_grid_delta must be positive")
+    if not 0.0 <= float(_cfg(config, "momentum_keep", 0.0)) <= 1.0:
+        raise ValueError("global_prior.momentum_keep must lie in [0, 1]")
+    if int(_cfg(config, "max_global_tokens", 512)) <= 0:
+        raise ValueError("global_prior.max_global_tokens must be positive")
+
+
+def _filter_disabled_evidence(
+    scene: VoxelScene,
+    *,
+    use_photo_stats: bool,
+    use_depth_stats: bool,
+    use_multiview_stats: bool,
+) -> VoxelScene:
+    disabled: set[str] = set()
+    if not use_photo_stats:
+        disabled.update(
+            {"photo_residual_mean", "photo_residual_variance", "photometric_residual"}
+        )
+    if not use_depth_stats:
+        disabled.update({"depth_residual", "depth_disagreement"})
+    if not use_multiview_stats:
+        disabled.update(
+            {
+                "multiview_reprojection_error",
+                "reprojection_error",
+                "ncc_valid_count",
+                "ncc_score",
+            }
+        )
+    selected = [
+        index for index, name in enumerate(scene.evidence_names) if name in disabled
+    ]
+    if not selected:
+        return scene
+    evidence = scene.token_evidence.clone()
+    evidence[:, selected] = 0
+    valid_masks = scene.valid_masks.clone()
+    mask_lookup = {name: index for index, name in enumerate(scene.mask_names)}
+    for evidence_index in selected:
+        name = scene.evidence_names[evidence_index]
+        for mask_name in (f"has_evidence_{name}", f"evidence_valid_{name}"):
+            mask_index = mask_lookup.get(mask_name)
+            if mask_index is not None:
+                valid_masks[:, mask_index] = False
+    if not use_depth_stats and "has_depth_prior" in mask_lookup:
+        valid_masks[:, mask_lookup["has_depth_prior"]] = False
+    if not use_multiview_stats and "has_multiview" in mask_lookup:
+        valid_masks[:, mask_lookup["has_multiview"]] = False
+    return scene.replace(token_evidence=evidence, valid_masks=valid_masks)
+
+
 def scene_to_inference_batch(
     scene: VoxelScene,
     *,
     expected_feature_names: tuple[str, ...] = (),
+    use_photo_stats: bool = True,
+    use_depth_stats: bool = True,
+    use_multiview_stats: bool = True,
 ) -> SimpleNamespace:
     """Build the model's duck-typed batch contract from one exported scene."""
 
+    scene = _filter_disabled_evidence(
+        scene,
+        use_photo_stats=use_photo_stats,
+        use_depth_stats=use_depth_stats,
+        use_multiview_stats=use_multiview_stats,
+    )
     sample = make_voxel_prior_sample(
         scene,
         structured_mask=None,
@@ -69,13 +156,37 @@ def scene_to_inference_batch(
     else:
         level_uncertainty = torch.empty(0, 1, device=levels.device, dtype=dtype)
 
-    def column(names: tuple[str, ...], default: float = 0.0) -> torch.Tensor:
+    def column(
+        names: tuple[str, ...], *, enabled: bool = True, default: float = 0.0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         value = _evidence_column(scene, names)
-        if value is None:
-            return torch.full((n, 1), default, device=sample.voxel_features.device, dtype=dtype)
-        return value.to(sample.voxel_features)
+        valid = _evidence_validity(scene, names)
+        if value is None or not enabled:
+            return (
+                torch.full(
+                    (n, 1), default, device=sample.voxel_features.device, dtype=dtype
+                ),
+                torch.zeros(n, 1, device=sample.voxel_features.device, dtype=torch.bool),
+            )
+        if valid is None:
+            valid = torch.isfinite(value).reshape(-1, 1)
+        return value.to(sample.voxel_features), valid.to(
+            device=sample.voxel_features.device, dtype=torch.bool
+        )
 
-    visibility = column(("visibility_count", "num_cameras", "view_count"))
+    photo, photo_valid = column(
+        ("photo_residual_mean", "photometric_residual"), enabled=use_photo_stats
+    )
+    depth, depth_valid = column(
+        ("depth_residual", "depth_disagreement"), enabled=use_depth_stats
+    )
+    multiview, multiview_valid = column(
+        ("multiview_reprojection_error", "reprojection_error"),
+        enabled=use_multiview_stats,
+    )
+    visibility, visibility_valid = column(
+        ("visibility_count", "num_cameras", "view_count")
+    )
     if scene.metadata.get("normalization_version") is None:
         scale = float(scene.metadata.get("num_cameras", 0))
         if scale <= 0 and visibility.numel():
@@ -83,11 +194,21 @@ def scene_to_inference_batch(
         visibility = visibility / max(scale, 1.0)
     ambiguity_evidence = torch.cat(
         [
-            column(("photo_residual_mean", "photometric_residual")),
-            column(("depth_residual", "depth_disagreement")),
-            column(("multiview_reprojection_error", "reprojection_error")),
+            photo,
+            depth,
+            multiview,
             level_uncertainty,
             visibility,
+        ],
+        dim=-1,
+    )
+    ambiguity_evidence_valid = torch.cat(
+        [
+            photo_valid,
+            depth_valid,
+            multiview_valid,
+            torch.ones_like(level_uncertainty, dtype=torch.bool),
+            visibility_valid,
         ],
         dim=-1,
     )
@@ -113,6 +234,7 @@ def scene_to_inference_batch(
         target_normals=scene.target_normals,
         masks=masks,
         ambiguity_evidence=ambiguity_evidence,
+        ambiguity_evidence_valid=ambiguity_evidence_valid,
         scene_ids=(scene.scene_id,),
     )
 
@@ -129,11 +251,19 @@ class GeoSVRPriorAdapter:
         evidence: EvidenceBuffer | None = None,
         log_path: str | Path | None = None,
     ) -> None:
+        validate_runtime_config(config)
         self.loaded = loaded
         self.prior = loaded.model
         self.normalizer = loaded.normalizer
         self.config = config
         self.device = torch.device(device)
+        global_transformer = getattr(self.prior, "global_transformer", None)
+        if global_transformer is not None:
+            # The checkpoint fixes parameter shapes, but the token budget is a
+            # parameter-free runtime cap and may be tuned per reconstruction.
+            global_transformer.max_global_tokens = int(
+                _cfg(config, "max_global_tokens", 512)
+            )
         self.evidence = evidence or EvidenceBuffer(fields=loaded.evidence_names or EvidenceBuffer().fields)
         self.exporter = VoxelStateExporter(
             coarse_level_offset=int(_cfg(config, "coarse_level_offset", 3)),
@@ -145,6 +275,9 @@ class GeoSVRPriorAdapter:
         self._last_grid_delta: torch.Tensor | None = None
         self._last_grid_gate: torch.Tensor | None = None
         self._last_log_variance: torch.Tensor | None = None
+        self._last_memory_mb: float | None = None
+        self._historical_cuda_peak_bytes = 0
+        self.last_stats: CorrectionStats | None = None
 
     @classmethod
     def from_checkpoint(
@@ -155,13 +288,28 @@ class GeoSVRPriorAdapter:
         device: str | torch.device = "cuda",
         evidence: EvidenceBuffer | None = None,
         log_path: str | Path | None = None,
+        allow_legacy_pickle: bool = False,
     ) -> "GeoSVRPriorAdapter":
-        loaded = load_prior_checkpoint(checkpoint, device=device, for_inference=True)
+        loaded = load_prior_checkpoint(
+            checkpoint,
+            device=device,
+            for_inference=True,
+            allow_legacy_pickle=allow_legacy_pickle,
+        )
         return cls(loaded, config, device=device, evidence=evidence, log_path=log_path)
 
     @property
     def mode(self) -> str:
         return str(_cfg(self.config, "mode", "correction"))
+
+    @property
+    def run_peak_memory_bytes(self) -> int:
+        """Return the run-wide CUDA peak, including intervals we reset locally."""
+
+        if self.device.type != "cuda":
+            return 0
+        current_peak = int(torch.cuda.max_memory_allocated(self.device))
+        return max(self._historical_cuda_peak_bytes, current_peak)
 
     def register_with_model(self, model: Any) -> None:
         identity = torch.cat([model.octpath.long(), model.octlevel.long()], dim=1)
@@ -182,6 +330,7 @@ class GeoSVRPriorAdapter:
         self._last_grid_delta = None
         self._last_grid_gate = None
         self._last_log_variance = None
+        self._last_memory_mb = None
 
     def is_due(self, iteration: int) -> bool:
         return bool(
@@ -211,8 +360,23 @@ class GeoSVRPriorAdapter:
             "ncc_score": ("voxel_ncc",),
             "ncc_valid_count": ("voxel_ncc_valid_count",),
         }
+        disabled: set[str] = set()
+        if not bool(_cfg(self.config, "use_photo_stats", True)):
+            disabled.add("photo_residual_mean")
+        if not bool(_cfg(self.config, "use_depth_stats", True)):
+            disabled.add("depth_residual")
+        if not bool(_cfg(self.config, "use_multiview_stats", True)):
+            disabled.update(
+                {
+                    "multiview_reprojection_error",
+                    "ncc_score",
+                    "ncc_valid_count",
+                }
+            )
         statistics: dict[str, torch.Tensor] = {}
         for target, names in candidates.items():
+            if target in disabled:
+                continue
             for name in names:
                 value = render_package.get(name)
                 if torch.is_tensor(value) and value.numel() == self.evidence.size:
@@ -227,11 +391,26 @@ class GeoSVRPriorAdapter:
         *,
         scene_id: str,
         iteration: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float | None]:
         if self._last_prediction_iteration == iteration:
             assert self._last_grid_delta is not None and self._last_grid_gate is not None
             assert self._last_log_variance is not None
-            return self._last_grid_delta, self._last_grid_gate, self._last_log_variance, 0.0
+            return (
+                self._last_grid_delta,
+                self._last_grid_gate,
+                self._last_log_variance,
+                0.0,
+                self._last_memory_mb,
+            )
+        baseline_memory = 0
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+            baseline_memory = torch.cuda.memory_allocated(self.device)
+            self._historical_cuda_peak_bytes = max(
+                self._historical_cuda_peak_bytes,
+                int(torch.cuda.max_memory_allocated(self.device)),
+            )
+            torch.cuda.reset_peak_memory_stats(self.device)
         started = time.perf_counter()
         scene = self.exporter.from_model(
             model,
@@ -245,6 +424,11 @@ class GeoSVRPriorAdapter:
         batch = scene_to_inference_batch(
             scene,
             expected_feature_names=self.loaded.feature_names,
+            use_photo_stats=bool(_cfg(self.config, "use_photo_stats", True)),
+            use_depth_stats=bool(_cfg(self.config, "use_depth_stats", True)),
+            use_multiview_stats=bool(
+                _cfg(self.config, "use_multiview_stats", True)
+            ),
         )
         batch = move_to_device(batch, self.device)
         # move_to_device intentionally leaves SimpleNamespace untouched.
@@ -275,17 +459,27 @@ class GeoSVRPriorAdapter:
         if grid_delta.device != model._geo_grid_pts.device:
             grid_delta = grid_delta.to(model._geo_grid_pts)
             grid_gate = grid_gate.to(model._geo_grid_pts)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+            peak_memory = torch.cuda.max_memory_allocated(self.device)
+            self._historical_cuda_peak_bytes = max(
+                self._historical_cuda_peak_bytes, int(peak_memory)
+            )
+            memory_mb = max(0, peak_memory - baseline_memory) / 1024**2
+        else:
+            memory_mb = None
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self._last_prediction_iteration = iteration
         self._last_grid_delta = grid_delta
         self._last_grid_gate = grid_gate
         self._last_log_variance = log_variance
-        return grid_delta, grid_gate, log_variance, elapsed_ms
+        self._last_memory_mb = memory_mb
+        return grid_delta, grid_gate, log_variance, elapsed_ms, memory_mb
 
     def regularization_loss(self, model: Any, *, scene_id: str, iteration: int) -> torch.Tensor:
         if self.mode != "regularization" or not self.is_due(iteration):
             return model._geo_grid_pts.sum() * 0.0
-        grid_delta, grid_gate, _, _ = self._predict_grid(
+        grid_delta, grid_gate, log_variance, elapsed_ms, memory_mb = self._predict_grid(
             model, scene_id=scene_id, iteration=iteration
         )
         loss = frozen_prior_regularization(
@@ -294,12 +488,39 @@ class GeoSVRPriorAdapter:
             grid_gate,
             grid_delta_is_gated=True,
         )
+        flat_gate = grid_gate.reshape(-1)
+        flat_delta = grid_delta.abs().reshape(-1)
+        changed = grid_delta.abs().reshape(grid_delta.shape[0], -1).amax(dim=1) > 1e-8
+        stats = CorrectionStats(
+            gate_mean=float(flat_gate.mean().detach().cpu()) if flat_gate.numel() else 0.0,
+            gate_p90=(
+                float(torch.quantile(flat_gate.float(), 0.9).detach().cpu())
+                if flat_gate.numel()
+                else 0.0
+            ),
+            delta_abs_mean=(
+                float(flat_delta.mean().detach().cpu()) if flat_delta.numel() else 0.0
+            ),
+            delta_abs_max=(
+                float(flat_delta.max().detach().cpu()) if flat_delta.numel() else 0.0
+            ),
+            changed_grid_fraction=(
+                float(changed.float().mean().detach().cpu()) if changed.numel() else 0.0
+            ),
+            predicted_uncertainty=float(
+                torch.exp(log_variance.clamp(-12, 12)).mean().detach().cpu()
+            ),
+            time_ms=elapsed_ms,
+            memory_mb=memory_mb,
+        )
+        self.last_stats = stats
+        self._write_log(iteration, stats)
         return float(_cfg(self.config, "regularization_weight", 0.05)) * loss
 
     def maybe_apply(self, model: Any, *, scene_id: str, iteration: int) -> CorrectionStats | None:
         if self.mode != "correction" or not self.is_due(iteration):
             return None
-        grid_delta, grid_gate, log_variance, elapsed_ms = self._predict_grid(
+        grid_delta, grid_gate, log_variance, elapsed_ms, memory_mb = self._predict_grid(
             model, scene_id=scene_id, iteration=iteration
         )
         stats = apply_global_correction(
@@ -317,14 +538,11 @@ class GeoSVRPriorAdapter:
             **{
                 **stats.__dict__,
                 "time_ms": elapsed_ms,
-                "memory_mb": (
-                    torch.cuda.max_memory_allocated(self.device) / 1024**2
-                    if self.device.type == "cuda"
-                    else None
-                ),
+                "memory_mb": memory_mb,
             }
         )
         self._write_log(iteration, stats)
+        self.last_stats = stats
         return stats
 
     def export_scene(

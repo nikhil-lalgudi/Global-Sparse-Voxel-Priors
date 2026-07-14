@@ -55,7 +55,7 @@ def build_spatial_neighbor_edges(
     keys = [
         (int(level), int(x), int(y), int(z))
         for level, (x, y, z) in zip(
-            levels.detach().cpu().tolist(), coordinates.detach().cpu().tolist(), strict=True
+            levels.detach().cpu().tolist(), coordinates.detach().cpu().tolist()
         )
     ]
     if len(set(keys)) != len(keys):
@@ -83,10 +83,15 @@ def build_sibling_edges(octpath: Tensor, octlevel: Tensor) -> Tensor:
         raise ValueError("octpath and octlevel must have matching lengths")
     groups: dict[tuple[int, int], list[tuple[int, int]]] = {}
     for index, (path, level) in enumerate(
-        zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist(), strict=True)
+        zip(paths.detach().cpu().tolist(), levels.detach().cpu().tolist())
     ):
         path, level = int(path), int(level)
         parent = parent_octpath(path, level)
+        # GeoSVR's level-one cells are the eight children of an implicit
+        # virtual level-zero root. They are siblings even though level zero is
+        # not an active rendered voxel.
+        if parent is None and level == 1:
+            parent = (0, 0)
         if parent is not None:
             parent_path, parent_level = parent
             shift = 3 * (MAX_NUM_LEVELS - level)

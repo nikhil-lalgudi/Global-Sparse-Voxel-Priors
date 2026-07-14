@@ -18,5 +18,8 @@
   "rendering_quality_preserved": null,
   "heldout_scene_generalization": null,
   "strong_qualitative_example_count": null,
-  "deterministic_scripts_and_seeds": true
+  "deterministic_scripts_and_seeds": true,
+  "exporter_integration_days": null,
+  "corrections_consistently_oversmooth": null,
+  "prior_inference_too_expensive": null
 }

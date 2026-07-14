@@ -1,4 +1,4 @@
-name: integrate_global_prior_tnt
+# Merge directly into upstream GeoSVR's YACS root.
 global_prior:
   enabled: true
   checkpoint: checkpoints/global_prior/best.pt

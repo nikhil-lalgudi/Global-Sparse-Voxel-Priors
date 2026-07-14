@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 import random
 from typing import Any
+import warnings
 
 import numpy as np
 import torch
@@ -50,9 +51,19 @@ class LoadedPrior:
 def capture_rng_state() -> dict[str, Any]:
     """Capture every RNG used by the training/data pipeline."""
 
+    numpy_state = np.random.get_state()
     state: dict[str, Any] = {
         "python": random.getstate(),
-        "numpy": np.random.get_state(),
+        "numpy": {
+            "bit_generator": str(numpy_state[0]),
+            # NumPy exposes MT19937 keys as uint32.  Older PyTorch builds can
+            # neither serialize nor weights-only load that storage dtype, so
+            # retain the exact values in the universally supported int64 form.
+            "keys": torch.from_numpy(numpy_state[1].astype(np.int64, copy=True)),
+            "position": int(numpy_state[2]),
+            "has_gaussian": int(numpy_state[3]),
+            "cached_gaussian": float(numpy_state[4]),
+        },
         "torch_cpu": torch.get_rng_state(),
         "torch_cuda": [],
     }
@@ -66,7 +77,19 @@ def restore_rng_state(state: Mapping[str, Any]) -> None:
     if missing:
         raise KeyError(f"RNG state is missing required entries: {missing}")
     random.setstate(state["python"])
-    np.random.set_state(state["numpy"])
+    numpy_state = state["numpy"]
+    if isinstance(numpy_state, Mapping):
+        np.random.set_state(
+            (
+                str(numpy_state["bit_generator"]),
+                numpy_state["keys"].detach().cpu().numpy().astype(np.uint32, copy=False),
+                int(numpy_state["position"]),
+                int(numpy_state["has_gaussian"]),
+                float(numpy_state["cached_gaussian"]),
+            )
+        )
+    else:  # Legacy version-one checkpoint loaded with explicit pickle opt-in.
+        np.random.set_state(numpy_state)
     torch.set_rng_state(state["torch_cpu"].cpu())
     cuda_states = state.get("torch_cuda", [])
     if cuda_states and torch.cuda.is_available():
@@ -182,16 +205,33 @@ def load_checkpoint_payload(
     path: str | Path,
     *,
     map_location: str | torch.device = "cpu",
+    allow_legacy_pickle: bool = False,
 ) -> dict[str, Any]:
     source = Path(path)
     if not source.is_file():
         raise FileNotFoundError(f"checkpoint does not exist: {source}")
-    # RNG tuples and NumPy state intentionally require the general unpickler.
-    # Checkpoints are local training artifacts and therefore trusted inputs.
     try:
-        payload = torch.load(source, map_location=map_location, weights_only=False)
-    except TypeError:  # PyTorch before weights_only was introduced.
+        payload = torch.load(source, map_location=map_location, weights_only=True)
+    except TypeError:  # PyTorch 1.13 in the original GeoSVR environment.
+        warnings.warn(
+            "This PyTorch version has no weights-only loader; only load locally "
+            "produced prior checkpoints.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         payload = torch.load(source, map_location=map_location)
+    except Exception as error:
+        if not allow_legacy_pickle:
+            raise ValueError(
+                "checkpoint is not compatible with safe weights-only loading; "
+                "only for a trusted legacy artifact, retry with allow_legacy_pickle=True"
+            ) from error
+        warnings.warn(
+            "Loading a trusted legacy checkpoint with Python pickle enabled.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        payload = torch.load(source, map_location=map_location, weights_only=False)
     if not isinstance(payload, dict):
         raise TypeError("checkpoint root must be a dictionary")
     if payload.get("format") != CHECKPOINT_FORMAT:
@@ -209,9 +249,14 @@ def instantiate_checkpoint_model(
     *,
     device: str | torch.device = "cpu",
     strict: bool = True,
+    allow_legacy_pickle: bool = False,
 ) -> tuple[nn.Module, dict[str, Any]]:
     payload = (
-        load_checkpoint_payload(payload_or_path, map_location=device)
+        load_checkpoint_payload(
+            payload_or_path,
+            map_location=device,
+            allow_legacy_pickle=allow_legacy_pickle,
+        )
         if isinstance(payload_or_path, (str, Path))
         else dict(payload_or_path)
     )
@@ -288,10 +333,15 @@ def load_prior_checkpoint(
     path: str | Path,
     device: str | torch.device = "cpu",
     for_inference: bool = True,
+    allow_legacy_pickle: bool = False,
 ) -> LoadedPrior:
     """Load the complete inference bundle consumed by the GeoSVR adapter."""
 
-    model, payload = instantiate_checkpoint_model(path, device=device)
+    model, payload = instantiate_checkpoint_model(
+        path,
+        device=device,
+        allow_legacy_pickle=allow_legacy_pickle,
+    )
     stats = normalization_from_checkpoint(payload)
     if for_inference:
         model.eval()

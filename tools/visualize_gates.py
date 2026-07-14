@@ -153,7 +153,7 @@ def write_scalar_ply(
         handle.write(f"property float {safe_name}\n")
         handle.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
         handle.write("end_header\n")
-        for point, value, color in zip(points, scalar, colors, strict=True):
+        for point, value, color in zip(points, scalar, colors):
             handle.write(
                 f"{point[0]:.9g} {point[1]:.9g} {point[2]:.9g} {value:.9g} "
                 f"{int(color[0])} {int(color[1])} {int(color[2])}\n"

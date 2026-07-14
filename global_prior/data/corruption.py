@@ -342,7 +342,7 @@ def apply_photometric_corruption(
     records = tuple(_sample_view_parameters(config, generator) for _ in range(batched.shape[0]))
     working = batched.to(dtype=torch.float32)
     output = torch.stack(
-        [_apply_view(view, parameters) for view, parameters in zip(working, records, strict=True)],
+        [_apply_view(view, parameters) for view, parameters in zip(working, records)],
         dim=0,
     ).to(dtype=images.dtype)
     if single:
@@ -370,7 +370,7 @@ def replay_photometric_corruption(images: Tensor, record: PhotometricCorruptionR
     output = torch.stack(
         [
             _apply_view(view.to(torch.float32), parameters)
-            for view, parameters in zip(batched, record.per_view, strict=True)
+            for view, parameters in zip(batched, record.per_view)
         ],
         dim=0,
     ).to(images.dtype)
@@ -574,6 +574,31 @@ def corrupt_geometry_state(
     # Compact masks are useful to training code but remain optional metadata.
     metadata["appearance_corruption_mask"] = appearance_mask.detach().cpu()
     metadata["branch_corruption_mask"] = branch_mask.detach().cpu()
+    from global_prior.graph.octree_graph import build_edge_attributes
+
+    corrupted_corners = logits[:, 0][scene.vox_key.long()]
+    rebuilt_edge_attr = build_edge_attributes(
+        edge_index,
+        scene.vox_center,
+        scene.vox_size,
+        scene.octlevel,
+        normals=normals,
+        corner_logits=corrupted_corners,
+    )
+    original_edge_width = scene.edge_attr.shape[1]
+    if original_edge_width == 8:
+        edge_attr = rebuilt_edge_attr
+    elif original_edge_width == 7:
+        # Legacy relation schema omitted log-size ratio (new column 5).
+        edge_attr = torch.cat(
+            (rebuilt_edge_attr[:, :5], rebuilt_edge_attr[:, 6:]), dim=-1
+        )
+    elif edge_index.shape[1] == 0:
+        edge_attr = rebuilt_edge_attr.new_empty((0, original_edge_width))
+    else:
+        raise ValueError(
+            f"cannot recompute unsupported edge_attr width {original_edge_width}"
+        )
     corrupted = scene.replace(
         geo_grid_logits=logits,
         voxel_normals=normals,
@@ -583,6 +608,9 @@ def corrupt_geometry_state(
         edge_index=edge_index,
         edge_type=edge_type,
         edge_attr=edge_attr,
+        # Surface supervision describes the clean/teacher state.  Preserve it
+        # across input corruption so erased geometry remains strongly weighted.
+        valid_masks=scene.valid_masks.clone(),
         metadata=metadata,
     )
     record = GeometryCorruptionRecord(int(seed), severity, parameters)

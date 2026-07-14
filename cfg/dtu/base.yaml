@@ -1,0 +1,31 @@
+# DTU reconstruction setup split out for the Section 20 command surface.
+# Together with geosvr.yaml this is equivalent to ../dtu_mesh.yaml.
+procedure:
+  prune_from: 8000
+  prune_every: 2000
+  prune_until: 18000
+  prune_thres_init: 0.00001
+  prune_thres_final: 0.001
+
+data:
+  eval: false
+  blend_mask: false
+  res_downscale: 2.0
+  ncc_scale: 0.5
+
+model:
+  outside_level: 1
+  vox_geo_mode: triinterp3
+  black_background: true
+  sh_degree: 2
+
+bounding:
+  bound_mode: pcd
+  pcd_density_rate: 0.01
+
+optimizer:
+  geo_lr: 0.05
+  lr_decay_ckpt: [18000]
+
+init:
+  sh_degree_init: 0

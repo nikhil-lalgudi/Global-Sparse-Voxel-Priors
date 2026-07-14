@@ -155,6 +155,38 @@ def _edge_attributes(
     )
 
 
+def build_edge_attributes(
+    edge_index: Tensor,
+    positions: Tensor,
+    sizes: Tensor,
+    levels: Tensor,
+    *,
+    normals: Tensor | None = None,
+    corner_logits: Tensor | None = None,
+) -> Tensor:
+    """Recompute relation features after masking or state corruption."""
+
+    if edge_index.ndim != 2 or edge_index.shape[0] != 2:
+        raise ValueError("edge_index must have shape [2, E]")
+    n = positions.shape[0]
+    if positions.shape != (n, 3) or sizes.reshape(-1, 1).shape != (n, 1):
+        raise ValueError("positions and sizes must have shapes [N,3] and [N,1]")
+    if levels.reshape(-1).shape != (n,):
+        raise ValueError("levels must have one entry per voxel")
+    if edge_index.numel() and (
+        int(edge_index.min()) < 0 or int(edge_index.max()) >= n
+    ):
+        raise IndexError("edge_index is out of range")
+    return _edge_attributes(
+        edge_index,
+        positions,
+        sizes.reshape(-1, 1),
+        levels.reshape(-1),
+        normals,
+        corner_logits,
+    )
+
+
 def _coarse_geometry(
     coarse: CoarseMap,
     positions: Tensor,

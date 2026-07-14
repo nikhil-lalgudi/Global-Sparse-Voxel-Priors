@@ -156,12 +156,18 @@ class LayoutChangeInfo:
         )
         for name in buffer.fields:
             if name in old_values:
+                if hasattr(buffer, '_ensure_field'):
+                    buffer._ensure_field(name)
                 buffer.values[name].copy_(
                     self.transfer_voxel_tensor(old_values[name]).to(destination))
             if name in old_valid:
+                if hasattr(buffer, '_ensure_field'):
+                    buffer._ensure_field(name)
                 buffer.valid[name].copy_(
                     self.transfer_voxel_tensor(old_valid[name]).to(destination))
-        if 'recently_subdivided' in buffer.values:
+        if 'recently_subdivided' in buffer.fields:
+            if hasattr(buffer, '_ensure_field'):
+                buffer._ensure_field('recently_subdivided')
             child = self.new_voxel_is_child.to(destination)
             buffer.values['recently_subdivided'][child] = 1.0
             buffer.valid['recently_subdivided'][child] = True

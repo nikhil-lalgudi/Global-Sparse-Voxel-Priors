@@ -167,6 +167,14 @@ def _is_residual_name(name: str) -> bool:
     return any(token in normalized for token in ("residual", "error", "disagreement"))
 
 
+def _evidence_validity(scene: VoxelScene, name: str) -> Tensor | None:
+    for mask_name in (f"has_evidence_{name}", f"evidence_valid_{name}"):
+        mask = scene.mask_column(mask_name)
+        if mask is not None:
+            return mask.bool()
+    return None
+
+
 def fit_normalization_stats(
     scenes: Iterable[VoxelScene],
     *,
@@ -196,6 +204,14 @@ def fit_normalization_stats(
     if width:
         evidence = torch.cat([scene.token_evidence.detach().float().cpu() for scene in scene_list], dim=0)
         finite = torch.isfinite(evidence)
+        cursor = 0
+        for scene in scene_list:
+            end = cursor + scene.num_voxels
+            for column, name in enumerate(names):
+                validity = _evidence_validity(scene, name)
+                if validity is not None:
+                    finite[cursor:end, column] &= validity.detach().cpu()
+            cursor = end
         lower_values: list[Tensor] = []
         upper_values: list[Tensor] = []
         visibility_scale_values: list[Tensor] = []
@@ -270,11 +286,14 @@ def normalize_evidence(
     num_cameras: int | None = None,
     clip: bool = True,
     robust_per_scene: bool = False,
+    valid_mask: Tensor | None = None,
 ) -> Tensor:
     """Robust-percentile normalize residuals and camera-normalize visibility."""
 
     if evidence.ndim != 2 or evidence.shape[1] != len(stats.evidence_names):
         raise ValueError("evidence width does not match normalization statistics")
+    if valid_mask is not None and valid_mask.shape != evidence.shape:
+        raise ValueError("valid_mask must match the evidence shape")
     result = evidence.clone()
     lower = stats.evidence_lower.to(evidence)
     upper = stats.evidence_upper.to(evidence)
@@ -290,10 +309,17 @@ def normalize_evidence(
         for column, name in enumerate(stats.evidence_names):
             if not _is_residual_name(name) or evidence.shape[0] == 0:
                 continue
-            values = evidence[:, column]
+            selected = (
+                torch.ones(evidence.shape[0], dtype=torch.bool, device=evidence.device)
+                if valid_mask is None
+                else valid_mask[:, column].to(device=evidence.device, dtype=torch.bool)
+            )
+            values = evidence[:, column][selected]
+            if values.numel() == 0:
+                continue
             low = torch.quantile(values, stats.lower_quantile)
             high = torch.quantile(values, stats.upper_quantile)
-            result[:, column] = (values - low) / (high - low).clamp_min(1e-8)
+            result[:, column] = (evidence[:, column] - low) / (high - low).clamp_min(1e-8)
             if clip:
                 result[:, column].clamp_(0, 1)
     return result
@@ -332,19 +358,34 @@ def normalize_scene(
         if scene.target_geo_grid_logits is None
         else normalize_density_logits(scene.target_geo_grid_logits, stats)
     )
+    evidence_validity = torch.ones_like(scene.token_evidence, dtype=torch.bool)
+    for column, name in enumerate(stats.evidence_names):
+        validity = _evidence_validity(scene, name)
+        if validity is not None:
+            evidence_validity[:, column] = validity.to(evidence_validity.device)
+    normalized_evidence = normalize_evidence(
+        scene.token_evidence,
+        stats,
+        num_cameras=int(scene.metadata.get("num_cameras", 0)) or None,
+        clip=clip_evidence,
+        robust_per_scene=True,
+        valid_mask=evidence_validity,
+    )
+    for column, name in enumerate(stats.evidence_names):
+        validity = _evidence_validity(scene, name)
+        if validity is not None:
+            normalized_evidence[:, column] = torch.where(
+                validity.to(normalized_evidence.device),
+                normalized_evidence[:, column],
+                torch.zeros_like(normalized_evidence[:, column]),
+            )
     return scene.replace(
         scene_center=torch.zeros_like(scene.scene_center),
         scene_extent=torch.ones_like(scene.scene_extent),
         vox_center=(scene.vox_center - center) / extent,
         vox_size=scene.vox_size / extent,
         geo_grid_logits=normalize_density_logits(scene.geo_grid_logits, stats),
-        token_evidence=normalize_evidence(
-            scene.token_evidence,
-            stats,
-            num_cameras=int(scene.metadata.get("num_cameras", 0)) or None,
-            clip=clip_evidence,
-            robust_per_scene=True,
-        ),
+        token_evidence=normalized_evidence,
         target_geo_grid_logits=normalized_target,
         metadata=metadata,
     )

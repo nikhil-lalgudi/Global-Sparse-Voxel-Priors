@@ -83,6 +83,7 @@ def test_checkpoint_round_trip_restores_model_runtime_and_all_rngs(tmp_path) -> 
     np.random.seed(100)
     torch.manual_seed(100)
     payload = load_checkpoint_payload(destination)
+    assert payload["rng_state"]["numpy"]["keys"].dtype == torch.int64
     restored_model, _ = instantiate_checkpoint_model(payload)
     restored_optimizer = torch.optim.AdamW(restored_model.parameters(), lr=9e-2)
     restored_scheduler = torch.optim.lr_scheduler.LambdaLR(restored_optimizer, lambda step: 1.0)

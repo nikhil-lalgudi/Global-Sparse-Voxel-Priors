@@ -1,0 +1,22 @@
+# Compose after train_mvp.yaml for the fixed-mask Section 19.1 diagnostic.
+name: one_scene_fixed_mask_overfit
+training:
+  train_dirs: [data/voxel_pairs/overfit]
+  val_dirs: [data/voxel_pairs/overfit]
+  output_dir: checkpoints/global_prior/overfit
+  epochs: 500
+  batch_size: 1
+  gradient_accumulation: 1
+  precision: fp32
+  overfit: true
+masking:
+  enabled: true
+  validation_enabled: true
+  probability: 1.0
+state_corruption:
+  enabled: false
+loss:
+  lambda_unc: 0.0
+  lambda_inv: 0.0
+metadata:
+  confidence_fusion: learned_only

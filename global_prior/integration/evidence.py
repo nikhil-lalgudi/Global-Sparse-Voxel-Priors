@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Iterable, Mapping
 
 import torch
@@ -56,15 +57,45 @@ class EvidenceBuffer:
             keys = keys[:, None]
         destination = torch.device(device) if device is not None else keys.device
         self.keys = keys.detach().clone().to(destination)
-        self.values = {
-            name: torch.zeros(self.size, 1, device=destination, dtype=torch.float32)
-            for name in self.fields
-        }
-        self.valid = {
-            name: torch.zeros(self.size, 1, device=destination, dtype=torch.bool)
-            for name in self.fields
-        }
+        # Allocate observation columns lazily.  At GeoSVR scale, eagerly
+        # materializing twelve float and twelve bool tensors can consume
+        # hundreds of megabytes even though most renderers expose only max_w.
+        self.values = {}
+        self.valid = {}
         self.signature = signature
+
+    def _ensure_field(self, name: str) -> None:
+        if self.keys is None:
+            raise RuntimeError("EvidenceBuffer must be initialized before use")
+        if name not in self.fields:
+            raise KeyError(name)
+        if name not in self.values:
+            self.values[name] = torch.zeros(
+                self.size, 1, device=self.keys.device, dtype=torch.float32
+            )
+            self.valid[name] = torch.zeros(
+                self.size, 1, device=self.keys.device, dtype=torch.bool
+            )
+
+    def field_value(self, name: str) -> torch.Tensor:
+        if self.keys is None:
+            raise RuntimeError("EvidenceBuffer must be initialized before use")
+        if name not in self.fields:
+            raise KeyError(name)
+        return self.values.get(
+            name,
+            torch.zeros(self.size, 1, device=self.keys.device, dtype=torch.float32),
+        )
+
+    def field_valid(self, name: str) -> torch.Tensor:
+        if self.keys is None:
+            raise RuntimeError("EvidenceBuffer must be initialized before use")
+        if name not in self.fields:
+            raise KeyError(name)
+        return self.valid.get(
+            name,
+            torch.zeros(self.size, 1, device=self.keys.device, dtype=torch.bool),
+        )
 
     def update(
         self,
@@ -82,8 +113,9 @@ class EvidenceBuffer:
             indices = torch.arange(self.size, device=self.keys.device)
         indices = indices.to(self.keys.device).long()
         for name, raw in statistics.items():
-            if name not in self.values:
+            if name not in self.fields:
                 continue
+            self._ensure_field(name)
             observed = raw.detach().to(device=self.keys.device, dtype=torch.float32).reshape(-1, 1)
             if observed.shape[0] != indices.numel():
                 raise ValueError(f"Statistic {name!r} does not match selected indices")
@@ -121,6 +153,8 @@ class EvidenceBuffer:
         device = old_keys.device
         new_keys = new_keys.to(device)
         self.initialize(new_keys, signature=signature, device=device)
+        for name in old_values:
+            self._ensure_field(name)
         matched = 0
         unmatched: list[int] = []
         for new_index, row in enumerate(new_keys):
@@ -129,7 +163,7 @@ class EvidenceBuffer:
                 unmatched.append(new_index)
                 continue
             matched += 1
-            for name in self.fields:
+            for name in old_values:
                 self.values[name][new_index] = old_values[name][old_index]
                 self.valid[name][new_index] = old_valid[name][old_index]
         if parent_index is not None:
@@ -139,38 +173,72 @@ class EvidenceBuffer:
             for new_index in unmatched:
                 parent = int(parent_index[new_index])
                 if 0 <= parent < self.size:
-                    for name in self.fields:
+                    for name in old_values:
                         self.values[name][new_index] = self.values[name][parent]
                         self.valid[name][new_index] = self.valid[name][parent]
-                    if "recently_subdivided" in self.values:
+                    if "recently_subdivided" in self.fields:
+                        self._ensure_field("recently_subdivided")
                         self.values["recently_subdivided"][new_index] = 1.0
                         self.valid["recently_subdivided"][new_index] = True
         return matched
 
     def tensor(self, selected_fields: Iterable[str] | None = None) -> torch.Tensor:
         names = tuple(selected_fields or self.fields)
-        missing = [name for name in names if name not in self.values]
+        missing = [name for name in names if name not in self.fields]
         if missing:
             raise KeyError(f"Unknown evidence fields: {missing}")
         if not names:
             return torch.empty(self.size, 0, device=self.keys.device if self.keys is not None else None)
-        return torch.cat([self.values[name] for name in names], dim=-1)
+        return torch.cat([self.field_value(name) for name in names], dim=-1)
 
     def validity_tensor(self, selected_fields: Iterable[str] | None = None) -> torch.Tensor:
         names = tuple(selected_fields or self.fields)
+        missing = [name for name in names if name not in self.fields]
+        if missing:
+            raise KeyError(f"Unknown evidence fields: {missing}")
         if not names:
             return torch.empty(self.size, 0, dtype=torch.bool)
-        return torch.cat([self.valid[name] for name in names], dim=-1)
+        return torch.cat([self.field_valid(name) for name in names], dim=-1)
 
-    def state_dict(self) -> dict[str, object]:
+    def state_dict(self, *, cpu: bool = False) -> dict[str, object]:
+        def stored(value: torch.Tensor | None) -> torch.Tensor | None:
+            if value is None:
+                return None
+            value = value.detach()
+            return value.cpu() if cpu else value
+
         return {
             "fields": self.fields,
             "momentum": self.momentum,
-            "keys": self.keys,
-            "values": self.values,
-            "valid": self.valid,
+            "keys": stored(self.keys),
+            "values": {name: stored(value) for name, value in self.values.items()},
+            "valid": {name: stored(value) for name, value in self.valid.items()},
             "signature": self.signature,
         }
+
+    def save(self, path: str | Path) -> Path:
+        """Atomically save a CPU sidecar alongside a GeoSVR checkpoint."""
+
+        from global_prior.utils import atomic_torch_save
+
+        destination = Path(path)
+        atomic_torch_save(self.state_dict(cpu=True), destination)
+        return destination
+
+    def load(self, path: str | Path, *, device: torch.device | str | None = None) -> None:
+        """Restore a weights-only evidence sidecar onto ``device``."""
+
+        source = Path(path)
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        map_location = device if device is not None else "cpu"
+        try:
+            state = torch.load(source, map_location=map_location, weights_only=True)
+        except TypeError:  # PyTorch 1.13 used by the original GeoSVR environment.
+            state = torch.load(source, map_location=map_location)
+        if not isinstance(state, Mapping):
+            raise TypeError("evidence sidecar root must be a mapping")
+        self.load_state_dict(state)
 
     def load_state_dict(self, state: Mapping[str, object]) -> None:
         self.fields = tuple(state["fields"])
@@ -179,3 +247,17 @@ class EvidenceBuffer:
         self.values = dict(state["values"])  # type: ignore[arg-type]
         self.valid = dict(state["valid"])  # type: ignore[arg-type]
         self.signature = state.get("signature")
+        if self.keys is None:
+            raise ValueError("evidence state must contain identity keys")
+        if self.keys.ndim != 2:
+            raise ValueError("evidence identity keys must have shape [N, D]")
+        unknown = (set(self.values) | set(self.valid)) - set(self.fields)
+        if unknown:
+            raise KeyError(f"evidence state has unknown fields: {sorted(unknown)}")
+        if set(self.values) != set(self.valid):
+            raise KeyError("evidence value and validity fields do not match")
+        for name in self.values:
+            if self.values[name].shape != (self.size, 1):
+                raise ValueError(f"evidence values for {name!r} have an invalid shape")
+            if self.valid[name].shape != (self.size, 1):
+                raise ValueError(f"evidence validity for {name!r} has an invalid shape")

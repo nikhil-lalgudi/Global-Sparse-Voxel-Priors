@@ -1,0 +1,20 @@
+# Compose after ../train_mvp.yaml.
+name: a4_structured_masks
+training:
+  output_dir: checkpoints/global_prior/ablations/a4_structured_masks
+masking:
+  families:
+    - random_surface
+    - spatial_block
+    - octree_branch
+    - planar_region
+    - low_visibility
+    - high_photo_residual
+    - coarse_voxel
+state_corruption:
+  enabled: false
+loss:
+  lambda_unc: 0.0
+  lambda_inv: 0.0
+metadata:
+  confidence_fusion: learned_only

@@ -21,6 +21,7 @@ from .octree_graph import (
     STRUCTURAL_EDGE,
     OctreeGraph,
     attach_graph,
+    build_edge_attributes,
     build_octree_graph,
     build_scene_graph,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "aggregate_corner_values",
     "attach_graph",
     "build_coarse_map",
+    "build_edge_attributes",
     "build_nearest_active_ancestor_index",
     "build_octree_graph",
     "build_parent_index",

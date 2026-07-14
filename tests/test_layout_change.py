@@ -29,3 +29,27 @@ def test_nonfinite_evidence_does_not_poison_existing_ema() -> None:
     evidence.update({"max_w": torch.tensor([float("nan")])})
     assert evidence.values["max_w"].item() == 0.5
     assert evidence.valid["max_w"].item()
+
+
+def test_evidence_sidecar_round_trip_is_weights_only_and_cpu_safe(tmp_path) -> None:
+    source = EvidenceBuffer(fields=("max_w", "photo_residual_mean"), momentum=0.8)
+    source.initialize(torch.tensor([[1, 2], [3, 4]]), signature=(2, 8))
+    source.update({"max_w": torch.tensor([0.2, 0.7])})
+    path = source.save(tmp_path / "iter005000_evidence.pt")
+
+    restored = EvidenceBuffer(fields=source.fields)
+    restored.load(path)
+    assert torch.equal(restored.keys, source.keys)
+    assert torch.equal(restored.values["max_w"], source.values["max_w"])
+    assert torch.equal(restored.valid["max_w"], source.valid["max_w"])
+    assert not restored.field_valid("photo_residual_mean").any()
+
+
+def test_evidence_columns_allocate_only_when_observed() -> None:
+    evidence = EvidenceBuffer(fields=("max_w", "photo_residual_mean"))
+    evidence.initialize(torch.tensor([[1, 1], [2, 1]]))
+    assert evidence.values == {} and evidence.valid == {}
+    assert not evidence.tensor().any()
+    evidence.update({"max_w": torch.tensor([0.2, 0.4])})
+    assert set(evidence.values) == {"max_w"}
+    assert not evidence.field_valid("photo_residual_mean").any()

@@ -33,11 +33,10 @@ def parent_sibling_average_delta(batch: Any) -> tuple[Tensor, Tensor]:
     if parent is None:
         parent = torch.full((n,), -1, dtype=torch.long, device=corners.device)
     parent = parent.reshape(-1).long().to(corners.device)
-    current_center = corners.mean(dim=-1, keepdim=True)
-    target_center = current_center.clone()
+    target_corners = corners.clone()
     has_context = parent >= 0
     if has_context.any():
-        target_center[has_context] = current_center[parent[has_context]]
+        target_corners[has_context] = corners[parent[has_context]]
 
     edge_index = _get(batch, "edge_index")
     edge_type = _get(batch, "edge_type")
@@ -46,15 +45,14 @@ def parent_sibling_average_delta(batch: Any) -> tuple[Tensor, Tensor]:
         if sibling.any():
             source = edge_index[0, sibling].long()
             destination = edge_index[1, sibling].long()
-            total = torch.zeros_like(current_center)
-            count = torch.zeros_like(current_center)
-            total.index_add_(0, source, current_center[destination])
-            count.index_add_(0, source, torch.ones_like(current_center[destination]))
+            total = torch.zeros_like(corners)
+            count = corners.new_zeros(n, 1)
+            total.index_add_(0, source, corners[destination])
+            count.index_add_(0, source, corners.new_ones(source.numel(), 1))
             use_sibling = (~has_context) & (count[:, 0] > 0)
-            target_center[use_sibling] = total[use_sibling] / count[use_sibling]
+            target_corners[use_sibling] = total[use_sibling] / count[use_sibling]
             has_context |= use_sibling
-    target = target_center.expand(-1, 8)
-    return target - corners, has_context[:, None].to(corners.dtype)
+    return target_corners - corners, has_context[:, None].to(corners.dtype)
 
 
 class ParentAveragingBaseline(nn.Module):
@@ -68,6 +66,9 @@ class ParentAveragingBaseline(nn.Module):
         )
         if training_mask is not None:
             context_gate = context_gate * training_mask.reshape(-1, 1).to(context_gate)
+        else:
+            # B1 is a masked-recovery baseline, not an unconditional smoother.
+            context_gate = torch.zeros_like(context_gate)
         latent = torch.cat([delta.mean(-1, keepdim=True), context_gate], dim=-1)
         return VoxelPriorOutput(
             voxel_corner_delta=delta,
